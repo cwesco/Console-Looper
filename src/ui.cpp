@@ -1,0 +1,533 @@
+// Console Looper - window (SWELL, dockable via REAPER's docker API).
+// Layout, colours and mouse behaviour follow Draw_Interface() in the Lua script.
+#ifndef WDL_NO_DEFINE_MINMAX
+#define WDL_NO_DEFINE_MINMAX
+#endif
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include "WDL/swell/swell.h"
+#include "WDL/swell/swell-dlggen.h"
+#endif
+
+#include "cl.h"
+#include "resource.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+extern HINSTANCE g_hInst;
+
+namespace cl {
+namespace {
+
+HWND g_hwnd = nullptr;
+int g_mx = 0, g_my = 0;
+bool g_left_down = false;
+
+HFONT g_f14 = nullptr, g_f11 = nullptr, g_f14b = nullptr, g_f16b = nullptr, g_f11b = nullptr;
+
+const char* kDockIdent = "ConsoleLooperWindow";
+const char* kWinExt = "ConsoleLooperExt";
+
+// ---- colours (Lua COL table) ------------------------------------------------
+struct Col { double r, g, b; };
+const Col BG{0.10, 0.10, 0.11}, GRID{0.14, 0.14, 0.15}, TXT{0.70, 0.70, 0.72},
+    ACCENT{0.35, 0.45, 0.55}, EMPTY{0.18, 0.18, 0.19};
+
+// gfx.set(r,g,b,a) alpha-blends over what is already there; GDI doesn't, so the
+// blend is done by hand against the known underlying colour.
+Col Over(const Col& fg, double a, const Col& bg) {
+  return {fg.r * a + bg.r * (1 - a), fg.g * a + bg.g * (1 - a), fg.b * a + bg.b * (1 - a)};
+}
+COLORREF CR(const Col& c) {
+  auto q = [](double v) { return (int)(std::max(0.0, std::min(1.0, v)) * 255.0 + 0.5); };
+  return RGB(q(c.r), q(c.g), q(c.b));
+}
+
+void Fill(HDC dc, double x, double y, double w, double h, const Col& c) {
+  HBRUSH b = CreateSolidBrush(CR(c));
+  RECT r = {(int)std::lround(x), (int)std::lround(y), (int)std::lround(x + w), (int)std::lround(y + h)};
+  FillRect(dc, &r, b);
+  DeleteObject(b);
+}
+void Frame(HDC dc, double x, double y, double w, double h, int t, const Col& c) {
+  Fill(dc, x, y, w, t, c);
+  Fill(dc, x, y + h - t, w, t, c);
+  Fill(dc, x, y, t, h, c);
+  Fill(dc, x + w - t, y, t, h, c);
+}
+void Dot(HDC dc, int cx, int cy, int rad, const Col& c) {
+  HBRUSH b = CreateSolidBrush(CR(c));
+  HPEN p = CreatePen(PS_SOLID, 1, CR(c));
+  HGDIOBJ ob = SelectObject(dc, b), op = SelectObject(dc, p);
+  Ellipse(dc, cx - rad, cy - rad, cx + rad + 1, cy + rad + 1);
+  SelectObject(dc, ob);
+  SelectObject(dc, op);
+  DeleteObject(b);
+  DeleteObject(p);
+}
+void TextAt(HDC dc, HFONT f, int x, int y, int w, const char* s, const Col& c) {
+  SelectObject(dc, f);
+  SetBkMode(dc, TRANSPARENT);
+  SetTextColor(dc, CR(c));
+  RECT r = {x, y, x + w, y + 24};
+  DrawText(dc, s, -1, &r, DT_LEFT | DT_TOP | DT_NOPREFIX | DT_SINGLELINE);
+}
+void TextCentered(HDC dc, HFONT f, double x, double y, double w, double h, const char* s, const Col& c) {
+  SelectObject(dc, f);
+  SetBkMode(dc, TRANSPARENT);
+  SetTextColor(dc, CR(c));
+  RECT r = {(int)x, (int)y, (int)(x + w), (int)(y + h)};
+  DrawText(dc, s, -1, &r, DT_CENTER | DT_VCENTER | DT_NOPREFIX | DT_SINGLELINE);
+}
+
+// ---- geometry (identical numbers to the Lua layout) ---------------------------
+struct Geo {
+  int margin = 11, sb_w = 12, rect_h = 44, stop_btn_w = 30, load_btn_w = 16;
+  int btn_gap = 5, btn_h = 30, grid_y = 220;
+  int list_w, stop_x, cell_w, load_x, sb_x, sb_total_h;
+  double btn_w;
+  Geo() {
+    list_w = kWindowW - margin * 2 - sb_w - 6;
+    stop_x = margin + list_w - stop_btn_w;
+    cell_w = stop_x - margin - load_btn_w - 2;
+    load_x = margin + cell_w + 2;
+    sb_x = kWindowW - margin - sb_w;
+    sb_total_h = rect_h * kViewLimit + 5 * (kViewLimit - 1);
+    btn_w = (kWindowW - margin * 2 - 5 * 3) / 4.0;
+  }
+  int LaneY(int lane) const { return 15 + (lane - 1) * (rect_h + 5); }
+  double BtnX(int i) const { return margin + (i % 4) * (btn_w + btn_gap); }
+  double BtnY(int i) const { return grid_y + (i / 4) * (btn_h + btn_gap); }
+};
+
+std::vector<MediaTrack*> Tracks() {
+  std::vector<MediaTrack*> v;
+  const int n = CountTracks(nullptr);
+  for (int i = 0; i < n; ++i) v.push_back(GetTrack(nullptr, i));
+  return v;
+}
+
+MediaTrack* LaneTrack(const std::vector<MediaTrack*>& t, int lane) {
+  const int idx = (int)std::floor(S.scroll_y) + lane;
+  return (idx >= 1 && idx <= (int)t.size()) ? t[idx - 1] : nullptr;
+}
+
+const char* ButtonLabel(int b) {
+  switch (b) {
+    case 1: return "+";
+    case 2: return "Grab";
+    case 3: return "Launch 4";
+    case 4: return "Up";
+    case 5: return "-";
+    case 6: return "Clear Sel";
+    case 7:
+      if (S.pending_record_stop) return "Stopping...";
+      if (S.is_recording_active) return "Stop";
+      if (S.pending_record_start) return "Cueing...";
+      return "Record";
+    case 8: return "Down";
+    case 9: return "< Start";
+    case 10: return S.pending_transport_stop ? "Stopping..." : "Stop";
+    case 11: return "Play";
+    case 12: return "End >";
+  }
+  return "";
+}
+
+// ---- input --------------------------------------------------------------------
+void OnLeftDown(int x, int y) {
+  const Geo g;
+  const auto tracks = Tracks();
+  for (int i = 1; i <= kViewLimit; ++i) {
+    MediaTrack* tr = LaneTrack(tracks, i);
+    if (!tr) continue;
+    const int yp = g.LaneY(i);
+    if (!(y > yp && y < yp + g.rect_h)) continue;
+    const std::string guid = TrackGuid(tr);
+    if (x >= g.stop_x && x <= g.margin + g.list_w) {
+      if (S.staged.count(guid)) {
+        StopCell(tr, guid);
+        S.flash_id = 99;
+        S.flash_time = Now();
+      }
+    } else if (x >= g.load_x && x < g.load_x + g.load_btn_w) {
+      LoadClipDialog(guid);
+    } else if (x >= g.margin && x < g.load_x) {
+      const bool copy_mod = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;  // Cmd on macOS
+      if (copy_mod && S.staged.count(guid)) {
+        S.cell_drag_source_guid = guid;
+      } else {
+        SetOnlyTrackSelected(tr);
+        LaunchClip(tr, guid);
+      }
+    }
+  }
+  for (int i = 0; i < 12; ++i) {
+    const double bx = g.BtnX(i), by = g.BtnY(i);
+    if (x > bx && x < bx + g.btn_w && y > by && y < by + g.btn_h) Engine_DoAction(i + 1);
+  }
+}
+
+void OnLeftUp(int x, int y) {
+  if (S.cell_drag_source_guid.empty()) return;
+  const Geo g;
+  const auto tracks = Tracks();
+  if (S.staged.count(S.cell_drag_source_guid)) {
+    for (int i = 1; i <= kViewLimit; ++i) {
+      const int yp = g.LaneY(i);
+      if (x >= g.margin && x < g.load_x && y > yp && y < yp + g.rect_h) {
+        MediaTrack* dst = LaneTrack(tracks, i);
+        if (dst) {
+          const std::string dg = TrackGuid(dst);
+          if (dg != S.cell_drag_source_guid) CopyCellTo(S.cell_drag_source_guid, dg);
+        }
+      }
+    }
+  }
+  S.cell_drag_source_guid.clear();
+}
+
+void OnRightDown(int x, int y) {
+  const Geo g;
+  const auto tracks = Tracks();
+  for (int i = 1; i <= kViewLimit; ++i) {
+    if (!LaneTrack(tracks, i)) continue;
+    const int yp = g.LaneY(i);
+    if (!(y > yp && y < yp + g.rect_h)) continue;
+    char label[64];
+    if (x >= g.stop_x && x <= g.margin + g.list_w) {
+      snprintf(label, sizeof(label), "Cell %d STOP", i);
+      Engine_EnterLearn(16 + i, label);
+      return;
+    } else if (x >= g.load_x && x < g.load_x + g.load_btn_w) {
+      return;  // load button has no learn action
+    } else if (x >= g.margin && x < g.load_x) {
+      snprintf(label, sizeof(label), "Cell %d LAUNCH", i);
+      Engine_EnterLearn(12 + i, label);
+      return;
+    }
+  }
+  if (x >= g.sb_x && x <= g.sb_x + g.sb_w && y >= 15 && y <= 15 + g.sb_total_h) {
+    if (y < 15 + g.sb_total_h / 2.0) Engine_EnterLearn(21, "Scrollbar UP");
+    else Engine_EnterLearn(22, "Scrollbar DOWN");
+    return;
+  }
+  for (int i = 0; i < 12; ++i) {
+    const double bx = g.BtnX(i), by = g.BtnY(i);
+    if (x > bx && x < bx + g.btn_w && y > by && y < by + g.btn_h) {
+      char label[32];
+      snprintf(label, sizeof(label), "Button %d", i + 1);
+      Engine_EnterLearn(i + 1, label);
+      return;
+    }
+  }
+}
+
+void OnDropFiles(HDROP hd) {
+  POINT pt = {0, 0};
+  DragQueryPoint(hd, &pt);
+  const Geo g;
+  const auto tracks = Tracks();
+  const UINT n = DragQueryFile(hd, 0xFFFFFFFF, nullptr, 0);
+  bool any = false;
+  for (UINT f = 0; f < n; ++f) {
+    char path[4096] = {0};
+    DragQueryFile(hd, f, path, sizeof(path));
+    for (int i = 1; i <= kViewLimit; ++i) {
+      const int yp = g.LaneY(i);
+      if (pt.y >= yp && pt.y <= yp + g.rect_h) {
+        MediaTrack* tr = LaneTrack(tracks, i);
+        if (tr) {
+          AssignFileToCell(TrackGuid(tr), path);
+          any = true;
+        }
+      }
+    }
+  }
+  if (any) SaveCellMemory();
+}
+
+// ---- painting -----------------------------------------------------------------
+void Paint(HWND hwnd) {
+  PAINTSTRUCT ps;
+  HDC dc = BeginPaint(hwnd, &ps);
+  if (!dc) return;
+
+  RECT cr;
+  GetClientRect(hwnd, &cr);
+  Fill(dc, 0, 0, std::max<int>(cr.right - cr.left, kWindowW), std::max<int>(std::abs(cr.bottom - cr.top), kWindowH), BG);
+
+  const Geo g;
+  const auto tracks = Tracks();
+  const double now = Now();
+  const double pulse = (std::sin(now * 8) + 1) / 2;
+  const bool playing = (GetPlayState() & 1) != 0;
+  const double play_pos = GetPlayPosition();
+  MediaTrack* sel = GetSelectedTrack(nullptr, 0);
+
+  for (int i = 1; i <= kViewLimit; ++i) {
+    MediaTrack* tr = LaneTrack(tracks, i);
+    if (!tr) continue;
+    const int tr_idx = (int)std::floor(S.scroll_y) + i;
+    const std::string guid = TrackGuid(tr);
+    const int yp = g.LaneY(i);
+
+    auto it = S.staged.find(guid);
+    const Staged* st = (it != S.staged.end()) ? &it->second : nullptr;
+
+    bool is_playing_now = false;
+    if (st && st->last_end && st->item_len && playing)
+      is_playing_now = play_pos >= (*st->last_end - *st->item_len) && play_pos <= *st->last_end;
+
+    const int native = GetTrackColor(tr);
+    Col cell = EMPTY;
+    if (is_playing_now) {
+      cell = Over(ACCENT, 0.4 + pulse * 0.4, BG);
+    } else if (native != 0) {
+      int r = 0, gg = 0, b = 0;
+      ColorFromNative(native, &r, &gg, &b);
+      cell = Over(Col{r / 255.0, gg / 255.0, b / 255.0}, 0.6, BG);
+    }
+    Fill(dc, g.margin, yp, g.cell_w, g.rect_h, cell);
+
+    if (sel == tr) Frame(dc, g.margin, yp, g.cell_w, g.rect_h, 2, Col{1, 0, 0});
+
+    char tbuf[32];
+    snprintf(tbuf, sizeof(tbuf), "Track %d", tr_idx);
+    TextAt(dc, g_f14, g.margin + 10, yp + 6, g.cell_w - 20, tbuf, Col{1, 1, 1});
+
+    const Col strip = Over(Col{0, 0, 0}, 0.3, cell);
+    Fill(dc, g.margin + 10, yp + 22, g.cell_w - 20, 16, strip);
+    TextAt(dc, g_f11, g.margin + 14, yp + 23, g.cell_w - 28, st ? st->name.c_str() : "[Empty]",
+           Over(Col{1, 1, 1}, st ? 0.8 : 0.3, strip));
+
+    // load (+) button
+    Fill(dc, g.load_x, yp, g.load_btn_w, g.rect_h, GRID);
+    TextCentered(dc, g_f14b, g.load_x, yp, g.load_btn_w, g.rect_h, "+", Over(Col{1, 1, 1}, 0.8, GRID));
+
+    // stop (X) button
+    const bool is_active = st && st->last_end && play_pos < *st->last_end;
+    const Col stop_col{is_active ? 0.6 : 0.2, 0.1, 0.1};
+    Fill(dc, g.stop_x, yp, g.stop_btn_w, g.rect_h, stop_col);
+    TextCentered(dc, g_f16b, g.stop_x, yp, g.stop_btn_w, g.rect_h, "X", Over(Col{1, 1, 1}, 0.8, stop_col));
+
+    if (st && !st->path.empty()) Dot(dc, g.margin + g.cell_w - 8, yp + 8, 4, Col{1, 0.8, 0});
+
+    if (S.learn_mode) {
+      if (S.learn_target == 12 + i) Frame(dc, g.margin, yp, g.cell_w + 1, g.rect_h + 1, 1, Col{1, 1, 0});
+      if (S.learn_target == 16 + i) Frame(dc, g.stop_x, yp, g.stop_btn_w + 1, g.rect_h + 1, 1, Col{1, 1, 0});
+    }
+  }
+
+  if (!S.cell_drag_source_guid.empty()) {
+    auto it = S.staged.find(S.cell_drag_source_guid);
+    if (it != S.staged.end()) {
+      std::string s = "Copy: " + (it->second.name.empty() ? std::string("clip") : it->second.name);
+      TextAt(dc, g_f11, g_mx + 12, g_my + 12, 240, s.c_str(), Col{1, 1, 0});
+    }
+  }
+
+  // scrollbar
+  Fill(dc, g.sb_x, 15, g.sb_w, g.sb_total_h, GRID);
+  const int nt = (int)tracks.size();
+  if (nt > kViewLimit) {
+    const double handle_h = std::max(10.0, ((double)kViewLimit / nt) * g.sb_total_h);
+    const double handle_y = 15 + (S.scroll_y / (nt - kViewLimit)) * (g.sb_total_h - handle_h);
+    Fill(dc, g.sb_x + 2, handle_y, g.sb_w - 4, handle_h, Col{0.4, 0.4, 0.4});
+  }
+  if (S.learn_mode) {
+    if (S.learn_target == 21) Frame(dc, g.sb_x, 15, g.sb_w + 1, g.sb_total_h / 2.0 + 1, 1, Col{1, 1, 0});
+    else if (S.learn_target == 22)
+      Frame(dc, g.sb_x, 15 + g.sb_total_h / 2.0, g.sb_w + 1, g.sb_total_h / 2.0 + 1, 1, Col{1, 1, 0});
+  }
+
+  // buttons
+  for (int i = 0; i < 12; ++i) {
+    const int b = i + 1;
+    const double bx = g.BtnX(i), by = g.BtnY(i);
+    const bool flashing = (S.flash_id == b && now - S.flash_time < 0.1);
+    const bool is_rec = (b == 7 && (S.is_recording_active || S.pending_record_start.has_value()));
+    const bool pend_stop = (b == 10 && S.pending_transport_stop.has_value()) ||
+                           (b == 7 && S.pending_record_stop.has_value());
+    Col c = GRID;
+    if (pend_stop) c = Col{0.8, 0.6, 0.1};
+    else if (is_rec) c = Col{0.8, 0.2, 0.2};
+    else if (flashing) c = Over(ACCENT, 0.8, BG);
+    Fill(dc, bx, by, g.btn_w, g.btn_h, c);
+    if (S.learn_mode && S.learn_target == b) Frame(dc, bx, by, g.btn_w + 1, g.btn_h + 1, 1, Col{1, 1, 0});
+    TextCentered(dc, g_f11b, bx, by, g.btn_w, g.btn_h, ButtonLabel(b), Over(TXT, 0.8, c));
+  }
+
+  EndPaint(hwnd, &ps);
+}
+
+void SaveWindowState() {
+  if (!g_hwnd) return;
+  bool floating = false;
+  const int dock = DockIsChildOfDock(g_hwnd, &floating);
+  char buf[32];
+  snprintf(buf, sizeof(buf), "%d", dock);
+  SetExtState(kWinExt, "dock", buf, true);
+  if (dock < 0) {
+    RECT r;
+    if (GetWindowRect(g_hwnd, &r)) {
+      snprintf(buf, sizeof(buf), "%d", (int)r.left);
+      SetExtState(kWinExt, "x", buf, true);
+      snprintf(buf, sizeof(buf), "%d", (int)std::min(r.top, r.bottom));
+      SetExtState(kWinExt, "y", buf, true);
+    }
+  }
+}
+
+INT_PTR CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  switch (msg) {
+    case WM_INITDIALOG:
+      g_f14 = CreateFont(14, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, "Arial");
+      g_f11 = CreateFont(11, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, "Arial");
+      g_f14b = CreateFont(14, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 0, 0, "Arial");
+      g_f16b = CreateFont(16, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 0, 0, "Arial");
+      g_f11b = CreateFont(11, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 0, 0, "Arial");
+      return 0;
+    case WM_PAINT:
+      Paint(hwnd);
+      return 0;
+    case WM_ERASEBKGND:
+      return 1;
+    case WM_LBUTTONDOWN:
+      SetFocus(hwnd);
+      SetCapture(hwnd);
+      g_left_down = true;
+      g_mx = (short)LOWORD(lp);
+      g_my = (short)HIWORD(lp);
+      OnLeftDown(g_mx, g_my);
+      UI_Redraw();
+      return 0;
+    case WM_LBUTTONUP:
+      g_mx = (short)LOWORD(lp);
+      g_my = (short)HIWORD(lp);
+      if (g_left_down) {
+        g_left_down = false;
+        ReleaseCapture();
+      }
+      OnLeftUp(g_mx, g_my);
+      UI_Redraw();
+      return 0;
+    case WM_RBUTTONDOWN:
+      SetFocus(hwnd);
+      g_mx = (short)LOWORD(lp);
+      g_my = (short)HIWORD(lp);
+      OnRightDown(g_mx, g_my);
+      UI_Redraw();
+      return 0;
+    case WM_MOUSEMOVE:
+      g_mx = (short)LOWORD(lp);
+      g_my = (short)HIWORD(lp);
+      if (!S.cell_drag_source_guid.empty()) UI_Redraw();
+      return 0;
+    case WM_MOUSEWHEEL: {
+      const short delta = (short)HIWORD(wp);
+      if (delta != 0) {
+        S.scroll_y = ClampScroll(S.scroll_y - (delta / 120.0));
+        UI_Redraw();
+      }
+      return 0;
+    }
+    case WM_KEYDOWN:
+      if (wp == VK_ESCAPE && S.learn_mode) {
+        Engine_CancelLearn("MIDI learn cancelled.\n");
+      } else if (!S.learn_mode) {
+        if (wp == VK_UP || wp == VK_LEFT) Engine_DoAction(4);
+        else if (wp == VK_DOWN || wp == VK_RIGHT) Engine_DoAction(8);
+      }
+      UI_Redraw();
+      return 0;
+    case WM_DROPFILES:
+      OnDropFiles((HDROP)wp);
+      DragFinish((HDROP)wp);
+      UI_Redraw();
+      return 0;
+    case WM_CLOSE:
+      UI_Close();
+      return 0;
+    case WM_DESTROY:
+      if (g_hwnd == hwnd) {
+        SaveWindowState();
+        DockWindowRemove(hwnd);
+        g_hwnd = nullptr;
+      }
+      for (HFONT* f : {&g_f14, &g_f11, &g_f14b, &g_f16b, &g_f11b}) {
+        if (*f) DeleteObject(*f);
+        *f = nullptr;
+      }
+      Engine_Close();
+      RefreshToolbar2(0, g_cmd_toggle);
+      return 0;
+  }
+  return 0;
+}
+
+}  // namespace
+
+bool UI_IsOpen() { return g_hwnd != nullptr; }
+
+void UI_Redraw() {
+  if (g_hwnd && IsWindowVisible(g_hwnd)) InvalidateRect(g_hwnd, nullptr, FALSE);
+}
+
+void UI_Open() {
+  if (g_hwnd) {
+    DockWindowActivate(g_hwnd);
+    return;
+  }
+  Engine_Open();
+  g_hwnd = CreateDialogParam(g_hInst, MAKEINTRESOURCE(IDD_CONSOLELOOPER), GetMainHwnd(), WndProc, 0);
+  if (!g_hwnd) {
+    Engine_Close();
+    return;
+  }
+  DockWindowAddEx(g_hwnd, "Console Looper", kDockIdent, true);
+
+  bool floating = false;
+  if (DockIsChildOfDock(g_hwnd, &floating) < 0) {
+    const char* xs = GetExtState(kWinExt, "x");
+    const char* ys = GetExtState(kWinExt, "y");
+    if (xs && *xs && ys && *ys) {
+      const int x = atoi(xs), y = atoi(ys);
+      if (x > -3000 && x < 10000 && y > -3000 && y < 10000)
+        SetWindowPos(g_hwnd, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+  }
+  ShowWindow(g_hwnd, SW_SHOW);
+  DockWindowActivate(g_hwnd);
+  RefreshToolbar2(0, g_cmd_toggle);
+}
+
+void UI_Close() {
+  if (g_hwnd) DestroyWindow(g_hwnd);
+}
+
+void UI_Toggle() {
+  if (g_hwnd) UI_Close();
+  else UI_Open();
+}
+
+}  // namespace cl
+
+#ifndef _WIN32
+// macOS: SWELL dialog resource (what mac_resgen would generate from an .rc).
+// Client size 350x325 px; scale 1.0 so the numbers are pixels.
+SWELL_DEFINE_DIALOG_RESOURCE_BEGIN(IDD_CONSOLELOOPER,
+                                   SWELL_DLG_WS_FLIPPED | SWELL_DLG_WS_NOAUTOSIZE |
+                                       SWELL_DLG_WS_OPAQUE | SWELL_DLG_WS_RESIZABLE |
+                                       SWELL_DLG_WS_DROPTARGET,
+                                   "Console Looper", 350, 325, 1.0)
+BEGIN
+END
+SWELL_DEFINE_DIALOG_RESOURCE_END(IDD_CONSOLELOOPER)
+#endif
