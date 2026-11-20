@@ -30,12 +30,10 @@ constexpr int    kWindowH         = 325;   // H
 constexpr double kLaunchMinLead   = 0.050;
 // Recording is started this early before the target bar, then the take is
 // trimmed to the exact bar line (start offset) before it is glued.
-constexpr double kRecordStartLead = 0.080;
+constexpr double kRecordStartLead = 0.100;
 // Recording is stopped this long after the end bar line so the media always
 // covers the whole last bar; the item is trimmed to the exact bar afterwards.
 constexpr double kRecordStopGuard = 0.030;
-// Delay between "record stopped" and cleanup (was a hard-coded 0.3 in Lua).
-constexpr double kRecordSettle    = 0.3;
 
 // ---------------------------------------------------------------------------
 // State
@@ -55,15 +53,9 @@ struct RecordSession {
   MediaTrack* track = nullptr;
   std::string track_guid;
   double start_time = 0.0;
+  double end_time = 0.0;
+  bool waiting_to_start = true;
   bool manual_stop = false;
-  std::optional<double> completion_time;
-  std::optional<double> planned_stop;  // bar line the stop was quantised to
-};
-
-struct PendingRecordStart {
-  MediaTrack* track = nullptr;
-  std::string track_guid;
-  double start_time = 0.0;
 };
 
 struct State {
@@ -88,11 +80,12 @@ struct State {
   // internal cell-to-cell copy drag (Cmd/Ctrl + drag)
   std::string cell_drag_source_guid;
 
-  // recording
+  // recording (v4.5)
+  int record_bar_length = 2;  // 1..16, set by the slider next to Rec
   bool is_recording_active = false;
   std::optional<RecordSession> recording_session;
-  std::optional<PendingRecordStart> pending_record_start;
-  std::optional<double> pending_record_stop;
+  std::optional<int> saved_repeat_state;
+  std::optional<int> saved_auto_punch_state;
   std::optional<double> pending_transport_stop;
   // set when a bar-quantised stop actually fires, so the stop handler uses the
   // intended bar line instead of "the bar after wherever the stop landed"

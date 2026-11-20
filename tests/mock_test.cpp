@@ -51,11 +51,11 @@ int main() {
   GetMediaItemTake_Source = [](MediaItem_Take* t)->PCM_source*{ return (PCM_source*)t; };
   GetMediaSourceFileName = [](PCM_source* s, char* b, int n){ snprintf(b,n,"%s",((MItem*)s)->path.c_str()); };
   GetMediaTrackInfo_Value = [](MediaTrack*, const char*){ return 0.0; };
+  GetToggleCommandState = [](int){ return 0; };
   GetPlayPosition = [](){ return g_play_pos; };
   GetPlayPosition2 = [](){ return g_play_pos + kAhead; };
   GetPlayState = [](){ return g_state; };
   GetProjExtState = [](ReaProject*, const char*, const char*, char* b, int){ b[0]=0; return 0; };
-  GetSelectedMediaItem = [](ReaProject*, int)->MediaItem*{ for(auto* t:g_tracks) for(auto* i:t->items) if(i->sel) return (MediaItem*)i; return nullptr; };
   GetSelectedTrack = [](ReaProject*, int)->MediaTrack*{ return (MediaTrack*)g_seltrack; };
   GetSetMediaTrackInfo_String = [](MediaTrack* t, const char* k, char* s, bool set){ if(!strcmp(k,"P_NAME")){ if(set) T(t)->name=s; else snprintf(s,64,"%s",T(t)->name.c_str()); } return true; };
   GetTakeName = [](MediaItem_Take*)->const char*{ return "take"; };
@@ -119,36 +119,67 @@ int main() {
   CHECK(NEAR(g_cursor,4.0),"cursor on the bar line: %f",g_cursor);
   CHECK(S.staged[g0].stopped,"cell marked stopped");
 
-  printf("T3: record from stopped (cursor 0.3) -> start at bar 2.0, manual stop at next bar\n");
-  for(auto* i:g_tracks[0]->items) delete i; g_tracks[0]->items.clear(); S.staged.erase(g0);
-  g_state=0; g_cursor=0.3; g_seltrack=g_tracks[0]; S.prev_play_state=0;
+  printf("T2b: Stop pressed with a clip queued for the stop bar -> queued item removed at once\n");
+  for(auto* i:g_tracks[0]->items) delete i; g_tracks[0]->items.clear();
+  S.staged[g0]=st; g_state=1; g_play_pos=1.0; S.prev_play_state=1; LaunchClip((MediaTrack*)g_tracks[0], g0); // item at 2.0
+  Engine_DoAction(10);
+  CHECK(g_tracks[0]->items.empty(),"queued item deleted (items=%zu)",g_tracks[0]->items.size());
+
+  printf("T4: RAPID launch then cell Stop (item still ahead of the playhead) -> deleted, not orphaned\n");
+  for(auto* i:g_tracks[0]->items) delete i; g_tracks[0]->items.clear();
+  S.staged[g0]=st; S.pending_transport_stop.reset(); g_state=1; g_play_pos=1.0; S.prev_play_state=1;
+  LaunchClip((MediaTrack*)g_tracks[0], g0);
+  CHECK(g_tracks[0]->items.size()==1 && NEAR(g_tracks[0]->items[0]->pos,2.0),"queued at 2.0");
+  StopCell((MediaTrack*)g_tracks[0], g0);
+  CHECK(g_tracks[0]->items.empty(),"item removed (items=%zu)",g_tracks[0]->items.size());
+  CHECK(S.staged[g0].stopped && !S.staged[g0].last_end,"cell state reset");
+
+  printf("T4b: launch while playing, then transport stops before the bar -> queued item deleted\n");
+  S.staged[g0]=st; g_state=1; g_play_pos=1.0; S.prev_play_state=1;
+  LaunchClip((MediaTrack*)g_tracks[0], g0);
+  g_state=0; g_play_pos=1.3; Engine_Tick();
+  CHECK(g_tracks[0]->items.empty(),"item removed on transport stop (items=%zu)",g_tracks[0]->items.size());
+
+  printf("T4c: playing clip + Stop cell mid-bar -> trimmed to bar end, kept\n");
+  S.staged[g0]=st; g_state=1; g_play_pos=1.0; S.prev_play_state=1; LaunchClip((MediaTrack*)g_tracks[0], g0); // at 2.0
+  g_play_pos=2.7; StopCell((MediaTrack*)g_tracks[0], g0);
+  CHECK(g_tracks[0]->items.size()==1 && NEAR(g_tracks[0]->items[0]->len,2.0),"len=%f",g_tracks[0]->items.empty()?-1:g_tracks[0]->items[0]->len);
+
+  printf("T5: slider length 2 bars; Rec from stopped (cursor 0.3) -> start bar 2.0, end 6.0\n");
+  for(auto* i:g_tracks[0]->items) delete i; g_tracks[0]->items.clear(); S.staged.clear();
+  g_state=0; g_cursor=0.3; g_seltrack=g_tracks[0]; S.prev_play_state=0; S.record_bar_length=2;
   Engine_DoAction(7);
-  CHECK(S.is_recording_active && NEAR(S.recording_session->start_time,2.0),"started, start=%f",S.recording_session->start_time);
-  g_play_pos=3.0; S.prev_play_state=1; Engine_DoAction(7);
-  CHECK(S.pending_record_stop && NEAR(*S.pending_record_stop,4.0),"stop planned at 4.0");
-  g_play_pos=4.01; Engine_Tick(); CHECK((g_state&4)!=0,"still recording inside the stop guard");
-  g_play_pos=4.04; Engine_Tick(); CHECK((g_state&4)==0,"record stopped after guard");
-  g_now+=0.4; Engine_Tick();
+  CHECK(S.is_recording_active && NEAR(S.recording_session->start_time,2.0) && NEAR(S.recording_session->end_time,6.0),"start=%f end=%f",S.recording_session->start_time,S.recording_session->end_time);
+  CHECK(NEAR(g_play_pos,1.9)&&g_state==1,"transport started 100 ms before the bar line (pos=%f)",g_play_pos);
+  Engine_Tick(); CHECK((g_state&4)!=0,"recording running before the bar line");
+  g_play_pos=6.01; Engine_Tick(); CHECK((g_state&4)!=0,"inside stop guard: still recording");
+  g_play_pos=6.04; Engine_Tick();
   { MItem* r=g_tracks[0]->items.front();
-    CHECK(NEAR(r->pos,2.0)&&NEAR(r->len,2.0),"recorded item pos=%f len=%f (1 bar, not 2)",r->pos,r->len);
-    CHECK(S.staged.count(g0)&&S.staged[g0].path=="glued.wav","cell got glued path");
+    CHECK(NEAR(r->pos,2.0),"item snapped to bar line: pos=%f",r->pos);
+    CHECK(NEAR(r->startoffs,0.1),"take offset trims pre-roll: %f",r->startoffs);
+    CHECK(r->loop && NEAR(r->len,40.0),"loop source, native span len=%f",r->len);
+    CHECK(S.staged.count(g0)&&NEAR(*S.staged[g0].item_len,4.0),"cell loop length = 2 bars");
     CHECK(!S.is_recording_active,"session closed"); }
 
-  printf("T3b: record while playing (audible 3.5) -> early start, trimmed to bar line 4.0\n");
-  for(auto* i:g_tracks[0]->items) delete i; g_tracks[0]->items.clear(); S.staged.erase(g0);
-  g_state=1; g_play_pos=3.5; S.prev_play_state=1; g_seltrack=g_tracks[0];
+  printf("T6: Rec while playing (audible 3.5), manual stop quantises to next bar\n");
+  for(auto* i:g_tracks[0]->items) delete i; g_tracks[0]->items.clear(); S.staged.clear();
+  g_state=1; g_play_pos=3.5; S.prev_play_state=1; g_seltrack=g_tracks[0]; S.record_bar_length=4;
   Engine_DoAction(7);
-  CHECK(S.pending_record_start && NEAR(S.pending_record_start->start_time,4.0),"cueing for 4.0");
-  g_play_pos=3.90; Engine_Tick(); CHECK(!S.is_recording_active,"not yet (outside lead)");
-  g_play_pos=3.93; Engine_Tick(); CHECK(S.is_recording_active,"started 70 ms early");
+  CHECK(NEAR(S.recording_session->start_time,4.0)&&NEAR(S.recording_session->end_time,12.0),"start 4.0 end 12.0");
+  g_play_pos=3.85; Engine_Tick(); CHECK(!(g_state&4),"not yet");
+  g_play_pos=3.91; Engine_Tick(); CHECK((g_state&4)!=0,"recording started 90 ms early");
   g_play_pos=5.0; Engine_DoAction(7);
-  CHECK(S.pending_record_stop && NEAR(*S.pending_record_stop,6.0),"stop planned at 6.0");
+  CHECK(S.recording_session->manual_stop && NEAR(S.recording_session->end_time,6.0),"stop quantised to 6.0 (end=%f)",S.recording_session->end_time);
   g_play_pos=6.04; Engine_Tick();
-  g_now+=0.4; Engine_Tick();
   { MItem* r=g_tracks[0]->items.front();
-    CHECK(NEAR(r->pos,4.0),"item snapped to bar line: pos=%f",r->pos);
-    CHECK(NEAR(r->startoffs,0.07),"take offset=%f",r->startoffs);
-    CHECK(NEAR(r->len,2.0),"len=%f (exactly 1 bar)",r->len); }
+    CHECK(NEAR(r->pos,4.0)&&NEAR(r->startoffs,0.09),"pos=%f offs=%f",r->pos,r->startoffs);
+    CHECK(S.staged[g0].item_len && NEAR(*S.staged[g0].item_len,2.0),"1-bar loop"); }
+
+  printf("T7: press Rec twice while cueing -> cancelled\n");
+  for(auto* i:g_tracks[0]->items) delete i; g_tracks[0]->items.clear(); S.staged.clear();
+  g_state=1; g_play_pos=3.0; S.prev_play_state=1;
+  Engine_DoAction(7); CHECK(S.is_recording_active,"cueing");
+  Engine_DoAction(7); CHECK(!S.is_recording_active && !g_tracks[0]->arm,"cancelled, track disarmed");
 
   printf("\n%s (%d failure%s)\n", g_fail?"FAILED":"ALL PASSED", g_fail, g_fail==1?"":"s");
   return g_fail;

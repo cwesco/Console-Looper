@@ -17,7 +17,6 @@
 #define REAPERAPI_WANT_CountTracks
 #define REAPERAPI_WANT_DeleteTrack
 #define REAPERAPI_WANT_DeleteTrackMediaItem
-#define REAPERAPI_WANT_DockIsChildOfDock
 #define REAPERAPI_WANT_DockWindowActivate
 #define REAPERAPI_WANT_DockWindowAddEx
 #define REAPERAPI_WANT_DockWindowRemove
@@ -36,10 +35,10 @@
 #define REAPERAPI_WANT_GetPlayPosition2
 #define REAPERAPI_WANT_GetPlayState
 #define REAPERAPI_WANT_GetProjExtState
-#define REAPERAPI_WANT_GetSelectedMediaItem
 #define REAPERAPI_WANT_GetSelectedTrack
 #define REAPERAPI_WANT_GetSetMediaTrackInfo_String
 #define REAPERAPI_WANT_GetTakeName
+#define REAPERAPI_WANT_GetToggleCommandState
 #define REAPERAPI_WANT_GetTrack
 #define REAPERAPI_WANT_GetTrackColor
 #define REAPERAPI_WANT_GetTrackGUID

@@ -1,6 +1,6 @@
 # Console Looper — REAPER extension (macOS)
 
-Port of `Console_Looper_v4_0.lua` to a native extension (`reaper_consolelooper.dylib`).
+Port of **Console Looper v4.5** (`Console_Looper_v4_5.lua`) to a native extension (`reaper_consolelooper.dylib`).
 
 ## Build & install
 ```
@@ -8,55 +8,56 @@ Port of `Console_Looper_v4_0.lua` to a native extension (`reaper_consolelooper.d
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build                          # universal arm64+x86_64; copies into UserPlugins
 ```
-Restart REAPER. Actions appear in the Action List under "Console Looper: …".
-Run **Console Looper: Show/hide window** (add it to a toolbar / startup action like you did the script).
-The engine runs while the window is open (same as the script running).
+(or let the GitHub Actions workflow build it). Restart REAPER, then use **Extensions → Console Looper**
+or the action *Console Looper: Show/hide window*. The engine runs while the window is open (like the script running).
+If a build is blocked by Gatekeeper: `xattr -cr ~/Library/Application\ Support/REAPER/UserPlugins/reaper_consolelooper.dylib`
+
+## Window
+Opens **floating** by default (position remembered). Right-click empty space → *Dock window in Docker* to dock it
+(your choice is remembered); un-check it to float again. Layout/controls as in v4.5, including the **bar-length slider**
+next to *Rec* (1–16 bars, saved per project as `RecordBarLength`).
 
 ## Actions
-* `Show/hide window` (toggle state follows the window)
-* `MIDI/OSC input` – map your controller to this; the *value* selects the learned button, exactly like the
-  script's `get_action_context` value. Right-click a control in the window to learn (5 s timeout, Esc cancels).
-* One action per control (Buttons 1–12, Launch/Stop cell 1–4, Scroll up/down) for native MIDI/key mapping. *(new)*
+Show/hide window · **MIDI/OSC input** (map a controller to it; the *value* selects the learned button, like the
+script) · one action per control (buttons 1–12, launch/stop cell 1–4, scroll up/down) for native MIDI/key mapping.
 
-## Behaviour kept
-Layout, colours, 4-lane view, scrollbar, wheel/arrow keys, drop-file and "+" load, Cmd+drag cell copy,
-Grab/Clear/Launch 4, bar-quantised Record and Stop with "Cueing…/Stopping…" states, loop lookahead (10 repeats),
-transport stop/start handling, MIDI learn, per-project cell memory (same `ConsoleLooper` ext-state keys, so
-existing projects load), floating window position.
+## v4.5 behaviour ported
+Fixed-length quantised Rec (length from slider; repeat/auto-punch toggles saved and restored; cancel-on-transport-stop),
+Stop cell (deletes queued items the playhead never reached, trims the playing one to the bar end), transport-stop
+handling (same delete/trim), Launch/Launch 4, grab/load/drop/Cmd-drag copy, MIDI learn, per-project cell memory
+(same `ConsoleLooper` ext-state keys).
 
-## Timing changes (all marked `TIMING:` in `engine.cpp`)
-1. **Render-head scheduling.** Launch/record targets are computed from `GetPlayPosition2()` + 50 ms, not the audible
-   `GetPlayPosition()`. Presses right before a bar line roll to the next bar instead of starting late/being skipped.
-2. **Insert, then play.** When launching from stopped, media is inserted before the transport starts.
-3. **Record is grid-aligned.** Recording starts 80 ms *before* the bar line and the take is trimmed to the exact
-   bar (start offset) before the glue step; the stop is guarded 30 ms past the end bar. Previously the loop started
-   up to one timer tick late, so every recorded loop was shifted off the grid.
-4. **Quantised Stop is sample-accurate in audio.** Items are trimmed to the bar line when you press Stop, not when the
-   transport finally stops. The Lua version also pushed items/cursor one bar too far after a quantised stop; fixed.
-5. **Input is event-driven**: mouse via window messages, MIDI via action hooks (no polling, no dropped repeats of the
-   same value — the Lua `val ~= last_val` filter was a polling artefact and is gone).
+## Fixes for your reported issues
+* **Floating by default**, docking optional (see above).
+* **Rapid launch/stop**: items queued ahead of the playhead are now deleted by *Stop cell* and on transport stop; the
+  bar-quantised *Stop* also removes anything queued at/after the stop bar the moment you press it (no stray blip).
 
-What is *not* possible: transport commands (`Main_OnCommand`) can only run on the main thread (~30 Hz timer), so the
-Stop command itself still lands a few ms after the bar line; (4) makes that inaudible.
+## Timing changes (marked `TIMING:` in `engine.cpp`)
+1. Launch/record targets are scheduled from the render head (`GetPlayPosition2`) + 50 ms, not the audible position, so
+   presses just before a bar line roll to the next bar instead of starting late or being skipped.
+2. When launching from stopped, media is inserted *before* the transport starts.
+3. Record starts 100 ms **before** the bar line (transport pre-rolls 100 ms when stopped) and the take's start offset is
+   trimmed onto the exact bar — the loop is grid-aligned instead of late by up to one timer tick.
+4. Quantised **Stop** is sample-accurate in audio: items are trimmed to the bar at press time; the cursor/items no
+   longer land a bar too far after a quantised stop.
+5. Input is event-driven (window messages / action hooks), not polled.
+Not possible: transport commands run on the main thread (~30 Hz), so the Stop *command* still lands a few ms late;
+(4) makes that inaudible.
 
-## Differences from the Lua script (please read)
-* **Lua bug in record completion:** it read the *measure number* returned by `TimeMap2_timeToBeats` as if it were
-  beats, so bar count/end time were wrong unless recording from bar 1. The port uses real measures (and multiples
-  of the actual bar length, not a fixed 4 beats). If you relied on the old result, say so.
-* `EnsureProjectLength` is dropped: `GetSetProjectInfo("PROJECT_LENGTH")` is not a documented key (it was a no-op).
-* The gfx-specific *drop guard* (re-asserting the play cursor for 0.5 s after a drop) is dropped; a native window's
-  drop doesn't go through REAPER's arrange view. (It could stall playback if left in.)
-* The in-window "Dock window in Docker" right-click menu is gone; use REAPER's own docker controls (window is
-  registered with the docker as `ConsoleLooperWindow`).
-* Window is not auto-reopened at startup (add the toggle action to a startup action list).
-* Project tab switches reload that project's cells; `Init_Project` (ensure 4 tracks) runs when the window opens.
-* `41385` (the action the script runs when finishing a recording) is called unchanged — I couldn't confirm what it
-  is from the SDK; check it's what you intend.
+## Deliberate differences from the Lua
+* **Rec stop** (pressing *Stop* while recording) ends on the **next bar line**; v4.5 stopped instantly and then set the
+  item to the full slider length although the audio was shorter. Pressing Rec while it is still cueing cancels it.
+* Recorded loops keep extending like launched loops (`native_end` was not set in v4.5, so they ended after 10 repeats).
+* When picking the recorded item, the nearest to the start wins (an older loop covering the region can't be mistaken for it).
+* `EnsureProjectLength` dropped (`PROJECT_LENGTH` isn't a documented `GetSetProjectInfo` key — it was a no-op).
+* The gfx *drop guard* is dropped (a native window's drops don't touch REAPER's cursor).
+* Not auto-reopened at startup (add the toggle action to a startup action list).
+* Project tab switch reloads that project's cells; `Init_Project` runs when the window opens.
 
 ## Verification status
-Compiled (syntax + warnings) against the real SDK/SWELL headers on Linux, and `tests/mock_test.cpp` runs the engine
-against a mock REAPER (120 BPM) covering launch quantising, queued stop, and both record paths — all pass.
-**Not yet run inside REAPER**: I had no macOS/REAPER here. First things to check: window paints and docks,
-Cmd+click copy-drag (`VK_CONTROL` = Cmd on SWELL), file drop onto a lane, MIDI-input action receives `val>0`, and
-record start/stop behaviour (`1013` toggles). Run the mock test with:
-`g++ -std=c++17 -DSWELL_PROVIDED_BY_APP -DSWELL_DLG_WS_DEFAULT_SCALING=128 -I src -I vendor/reaper-sdk/sdk -I vendor/reaper-sdk tests/mock_test.cpp src/engine.cpp -o t && ./t`
+Compiled against the real SDK/SWELL headers (Linux, syntax + warnings) and `tests/mock_test.cpp` exercises the engine
+against a mock REAPER (120 BPM): launch quantising, quantised stop, rapid launch/stop, both record paths, slider length,
+cancel — all pass. **Not run inside REAPER yet.** Check first: window paints/floats/docks, Cmd+click copy-drag,
+file drop, MIDI-input action value, record start/stop (`1013` toggles), slider drag.
+Mock test: `g++ -std=c++17 -DSWELL_PROVIDED_BY_APP -I src -I vendor/reaper-sdk/sdk -I vendor/reaper-sdk tests/mock_test.cpp src/engine.cpp -o t && ./t`
+(on Linux add `-DSWELL_DLG_WS_DEFAULT_SCALING=128` for ui.cpp only).

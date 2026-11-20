@@ -23,13 +23,14 @@
 extern HINSTANCE g_hInst;
 
 namespace cl {
+void UI_Recreate(bool docked);
 namespace {
 
 HWND g_hwnd = nullptr;
 int g_mx = 0, g_my = 0;
 bool g_left_down = false;
 
-HFONT g_f14 = nullptr, g_f11 = nullptr, g_f14b = nullptr, g_f16b = nullptr, g_f11b = nullptr;
+HFONT g_f14 = nullptr, g_f11 = nullptr, g_f14b = nullptr, g_f16b = nullptr, g_f11b = nullptr, g_f10b = nullptr;
 
 const char* kDockIdent = "ConsoleLooperWindow";
 const char* kWinExt = "ConsoleLooperExt";
@@ -104,6 +105,10 @@ struct Geo {
   int LaneY(int lane) const { return 15 + (lane - 1) * (rect_h + 5); }
   double BtnX(int i) const { return margin + (i % 4) * (btn_w + btn_gap); }
   double BtnY(int i) const { return grid_y + (i / 4) * (btn_h + btn_gap); }
+  // v4.5: the Rec button (index 6) is narrower and has a bar-length slider beside it
+  double BtnW(int i) const { return i == 6 ? std::floor(btn_w * 0.58) : btn_w; }
+  double SliderX() const { return BtnX(6) + BtnW(6) + 3; }
+  double SliderW() const { return btn_w - BtnW(6) - 3; }
 };
 
 std::vector<MediaTrack*> Tracks() {
@@ -127,10 +132,9 @@ const char* ButtonLabel(int b) {
     case 5: return "-";
     case 6: return "Clear Sel";
     case 7:
-      if (S.pending_record_stop) return "Stopping...";
+      if (S.recording_session && S.recording_session->manual_stop) return "Stop...";
       if (S.is_recording_active) return "Stop";
-      if (S.pending_record_start) return "Cueing...";
-      return "Record";
+      return "Rec";
     case 8: return "Down";
     case 9: return "< Start";
     case 10: return S.pending_transport_stop ? "Stopping..." : "Stop";
@@ -138,6 +142,20 @@ const char* ButtonLabel(int b) {
     case 12: return "End >";
   }
   return "";
+}
+
+bool g_dragging_slider = false;
+bool g_docked = false;       // true when registered with REAPER's docker
+bool g_recreating = false;   // window is being rebuilt (float <-> dock); keep the engine running
+
+void UpdateSlider(int x) {
+  const Geo g;
+  const double pct = std::max(0.0, std::min(1.0, (x - g.SliderX()) / g.SliderW()));
+  const int bars = std::max(1, std::min(16, (int)std::floor(pct * 15.99) + 1));
+  if (bars != S.record_bar_length) {
+    S.record_bar_length = bars;
+    SaveCellMemory();
+  }
 }
 
 // ---- input --------------------------------------------------------------------
@@ -169,8 +187,12 @@ void OnLeftDown(int x, int y) {
     }
   }
   for (int i = 0; i < 12; ++i) {
-    const double bx = g.BtnX(i), by = g.BtnY(i);
-    if (x > bx && x < bx + g.btn_w && y > by && y < by + g.btn_h) Engine_DoAction(i + 1);
+    const double bx = g.BtnX(i), by = g.BtnY(i), bw = g.BtnW(i);
+    if (x > bx && x < bx + bw && y > by && y < by + g.btn_h) Engine_DoAction(i + 1);
+    if (i == 6 && x >= g.SliderX() && x <= g.SliderX() + g.SliderW() && y >= by && y <= by + g.btn_h) {
+      g_dragging_slider = true;
+      UpdateSlider(x);
+    }
   }
 }
 
@@ -193,7 +215,8 @@ void OnLeftUp(int x, int y) {
   S.cell_drag_source_guid.clear();
 }
 
-void OnRightDown(int x, int y) {
+// returns true when the click was consumed (learn target); false -> show context menu
+bool OnRightDown(int x, int y) {
   const Geo g;
   const auto tracks = Tracks();
   for (int i = 1; i <= kViewLimit; ++i) {
@@ -204,29 +227,30 @@ void OnRightDown(int x, int y) {
     if (x >= g.stop_x && x <= g.margin + g.list_w) {
       snprintf(label, sizeof(label), "Cell %d STOP", i);
       Engine_EnterLearn(16 + i, label);
-      return;
+      return true;
     } else if (x >= g.load_x && x < g.load_x + g.load_btn_w) {
-      return;  // load button has no learn action
+      return true;  // load button has no learn action
     } else if (x >= g.margin && x < g.load_x) {
       snprintf(label, sizeof(label), "Cell %d LAUNCH", i);
       Engine_EnterLearn(12 + i, label);
-      return;
+      return true;
     }
   }
   if (x >= g.sb_x && x <= g.sb_x + g.sb_w && y >= 15 && y <= 15 + g.sb_total_h) {
     if (y < 15 + g.sb_total_h / 2.0) Engine_EnterLearn(21, "Scrollbar UP");
     else Engine_EnterLearn(22, "Scrollbar DOWN");
-    return;
+    return true;
   }
   for (int i = 0; i < 12; ++i) {
     const double bx = g.BtnX(i), by = g.BtnY(i);
-    if (x > bx && x < bx + g.btn_w && y > by && y < by + g.btn_h) {
+    if (x > bx && x < bx + g.BtnW(i) && y > by && y < by + g.btn_h) {
       char label[32];
       snprintf(label, sizeof(label), "Button %d", i + 1);
       Engine_EnterLearn(i + 1, label);
-      return;
+      return true;
     }
   }
+  return false;
 }
 
 void OnDropFiles(HDROP hd) {
@@ -350,18 +374,29 @@ void Paint(HWND hwnd) {
   // buttons
   for (int i = 0; i < 12; ++i) {
     const int b = i + 1;
-    const double bx = g.BtnX(i), by = g.BtnY(i);
+    const double bx = g.BtnX(i), by = g.BtnY(i), bw = g.BtnW(i);
     const bool flashing = (S.flash_id == b && now - S.flash_time < 0.1);
-    const bool is_rec = (b == 7 && (S.is_recording_active || S.pending_record_start.has_value()));
-    const bool pend_stop = (b == 10 && S.pending_transport_stop.has_value()) ||
-                           (b == 7 && S.pending_record_stop.has_value());
+    const bool is_rec = (b == 7 && S.is_recording_active);
+    const bool settling = S.recording_session && S.recording_session->manual_stop;
+    const bool pend_stop = (b == 10 && S.pending_transport_stop.has_value()) || (b == 7 && settling);
     Col c = GRID;
     if (pend_stop) c = Col{0.8, 0.6, 0.1};
     else if (is_rec) c = Col{0.8, 0.2, 0.2};
     else if (flashing) c = Over(ACCENT, 0.8, BG);
-    Fill(dc, bx, by, g.btn_w, g.btn_h, c);
-    if (S.learn_mode && S.learn_target == b) Frame(dc, bx, by, g.btn_w + 1, g.btn_h + 1, 1, Col{1, 1, 0});
-    TextCentered(dc, g_f11b, bx, by, g.btn_w, g.btn_h, ButtonLabel(b), Over(TXT, 0.8, c));
+    Fill(dc, bx, by, bw, g.btn_h, c);
+    if (S.learn_mode && S.learn_target == b) Frame(dc, bx, by, bw + 1, g.btn_h + 1, 1, Col{1, 1, 0});
+    TextCentered(dc, g_f11b, bx, by, bw, g.btn_h, ButtonLabel(b), Over(TXT, 0.8, c));
+
+    if (b == 7) {  // record-length slider ("4b")
+      const double sx = g.SliderX(), sw = g.SliderW();
+      Fill(dc, sx, by, sw, g.btn_h, EMPTY);
+      const double fill_w = std::floor(((S.record_bar_length - 1) / 15.0) * sw);
+      Fill(dc, sx, by, fill_w, g.btn_h, Over(ACCENT, 0.6, EMPTY));
+      Frame(dc, sx, by, sw, g.btn_h, 1, GRID);
+      char sb[16];
+      snprintf(sb, sizeof(sb), "%db", S.record_bar_length);
+      TextCentered(dc, g_f10b, sx, by, sw, g.btn_h, sb, Over(Col{1, 1, 1}, 0.9, EMPTY));
+    }
   }
 
   EndPaint(hwnd, &ps);
@@ -369,20 +404,35 @@ void Paint(HWND hwnd) {
 
 void SaveWindowState() {
   if (!g_hwnd) return;
-  bool floating = false;
-  const int dock = DockIsChildOfDock(g_hwnd, &floating);
-  char buf[32];
-  snprintf(buf, sizeof(buf), "%d", dock);
-  SetExtState(kWinExt, "dock", buf, true);
-  if (dock < 0) {
+  SetExtState(kWinExt, "docked", g_docked ? "1" : "0", true);
+  if (!g_docked) {
     RECT r;
     if (GetWindowRect(g_hwnd, &r)) {
+      char buf[32];
       snprintf(buf, sizeof(buf), "%d", (int)r.left);
       SetExtState(kWinExt, "x", buf, true);
       snprintf(buf, sizeof(buf), "%d", (int)std::min(r.top, r.bottom));
       SetExtState(kWinExt, "y", buf, true);
     }
   }
+}
+
+void ShowContextMenu(HWND hwnd, int x, int y) {
+  HMENU m = CreatePopupMenu();
+  static char label[] = "Dock window in Docker";
+  MENUITEMINFO mi = {0};
+  mi.cbSize = sizeof(mi);
+  mi.fMask = MIIM_TYPE | MIIM_ID | MIIM_STATE;
+  mi.fType = MFT_STRING;
+  mi.fState = g_docked ? MFS_CHECKED : 0;
+  mi.wID = 1;
+  mi.dwTypeData = label;
+  InsertMenuItem(m, 0, TRUE, &mi);
+  POINT p = {x, y};
+  ClientToScreen(hwnd, &p);
+  const int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, 0, hwnd, nullptr);
+  DestroyMenu(m);
+  if (cmd == 1) PostMessage(hwnd, WM_USER + 1001, g_docked ? 0 : 1, 0);  // handled after this message returns
 }
 
 INT_PTR CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -393,6 +443,7 @@ INT_PTR CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       g_f14b = CreateFont(14, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 0, 0, "Arial");
       g_f16b = CreateFont(16, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 0, 0, "Arial");
       g_f11b = CreateFont(11, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 0, 0, "Arial");
+      g_f10b = CreateFont(10, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 0, 0, "Arial");
       return 0;
     case WM_PAINT:
       Paint(hwnd);
@@ -415,6 +466,7 @@ INT_PTR CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_left_down = false;
         ReleaseCapture();
       }
+      g_dragging_slider = false;
       OnLeftUp(g_mx, g_my);
       UI_Redraw();
       return 0;
@@ -422,13 +474,17 @@ INT_PTR CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       SetFocus(hwnd);
       g_mx = (short)LOWORD(lp);
       g_my = (short)HIWORD(lp);
-      OnRightDown(g_mx, g_my);
+      if (!OnRightDown(g_mx, g_my)) ShowContextMenu(hwnd, g_mx, g_my);
       UI_Redraw();
+      return 0;
+    case WM_USER + 1001:
+      UI_Recreate(wp != 0);
       return 0;
     case WM_MOUSEMOVE:
       g_mx = (short)LOWORD(lp);
       g_my = (short)HIWORD(lp);
-      if (!S.cell_drag_source_guid.empty()) UI_Redraw();
+      if (g_dragging_slider && g_left_down) UpdateSlider(g_mx);
+      if (!S.cell_drag_source_guid.empty() || g_dragging_slider) UI_Redraw();
       return 0;
     case WM_MOUSEWHEEL: {
       const short delta = (short)HIWORD(wp);
@@ -458,15 +514,17 @@ INT_PTR CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DESTROY:
       if (g_hwnd == hwnd) {
         SaveWindowState();
-        DockWindowRemove(hwnd);
+        if (g_docked) DockWindowRemove(hwnd);
         g_hwnd = nullptr;
       }
-      for (HFONT* f : {&g_f14, &g_f11, &g_f14b, &g_f16b, &g_f11b}) {
+      for (HFONT* f : {&g_f14, &g_f11, &g_f14b, &g_f16b, &g_f11b, &g_f10b}) {
         if (*f) DeleteObject(*f);
         *f = nullptr;
       }
-      Engine_Close();
-      RefreshToolbar2(0, g_cmd_toggle);
+      if (!g_recreating) {
+        Engine_Close();
+        RefreshToolbar2(0, g_cmd_toggle);
+      }
       return 0;
   }
   return 0;
@@ -480,21 +538,14 @@ void UI_Redraw() {
   if (g_hwnd && IsWindowVisible(g_hwnd)) InvalidateRect(g_hwnd, nullptr, FALSE);
 }
 
-void UI_Open() {
-  if (g_hwnd) {
-    DockWindowActivate(g_hwnd);
-    return;
-  }
-  Engine_Open();
+static void CreateWindowInMode(bool docked) {
+  g_docked = docked;
   g_hwnd = CreateDialogParam(g_hInst, MAKEINTRESOURCE(IDD_CONSOLELOOPER), GetMainHwnd(), WndProc, 0);
-  if (!g_hwnd) {
-    Engine_Close();
-    return;
-  }
-  DockWindowAddEx(g_hwnd, "Console Looper", kDockIdent, true);
-
-  bool floating = false;
-  if (DockIsChildOfDock(g_hwnd, &floating) < 0) {
+  if (!g_hwnd) return;
+  if (docked) {
+    DockWindowAddEx(g_hwnd, "Console Looper", kDockIdent, true);
+  } else {
+    // floating (default): remembered position if we have one
     const char* xs = GetExtState(kWinExt, "x");
     const char* ys = GetExtState(kWinExt, "y");
     if (xs && *xs && ys && *ys) {
@@ -504,8 +555,36 @@ void UI_Open() {
     }
   }
   ShowWindow(g_hwnd, SW_SHOW);
-  DockWindowActivate(g_hwnd);
+  if (docked) DockWindowActivate(g_hwnd);
+}
+
+void UI_Open() {
+  if (g_hwnd) {
+    if (g_docked) DockWindowActivate(g_hwnd);
+    return;
+  }
+  Engine_Open();
+  const char* d = GetExtState(kWinExt, "docked");
+  CreateWindowInMode(d && d[0] == '1');  // floating unless the user chose to dock it
+  if (!g_hwnd) {
+    Engine_Close();
+    return;
+  }
   RefreshToolbar2(0, g_cmd_toggle);
+}
+
+// Switch between floating and docked without stopping the engine.
+void UI_Recreate(bool docked) {
+  if (!g_hwnd) return;
+  g_recreating = true;
+  DestroyWindow(g_hwnd);  // WM_DESTROY saves the old mode's state
+  SetExtState(kWinExt, "docked", docked ? "1" : "0", true);
+  CreateWindowInMode(docked);
+  g_recreating = false;
+  if (!g_hwnd) {  // couldn't rebuild: shut down cleanly
+    Engine_Close();
+    RefreshToolbar2(0, g_cmd_toggle);
+  }
 }
 
 void UI_Close() {

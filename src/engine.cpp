@@ -43,6 +43,8 @@ static std::vector<MediaTrack*> AllTracks() {
   return v;
 }
 
+static void CancelActiveRecording();
+
 static bool IsPlaying() { return (GetPlayState() & 1) != 0; }
 static bool IsRecordingState() { return (GetPlayState() & 4) != 0; }
 
@@ -143,6 +145,9 @@ void SaveCellMemory() {
   char cnt[32];
   snprintf(cnt, sizeof(cnt), "%d", count);
   SetProjExtState(nullptr, kExt, "CellCount", cnt);
+  char rbl[16];
+  snprintf(rbl, sizeof(rbl), "%d", S.record_bar_length);
+  SetProjExtState(nullptr, kExt, "RecordBarLength", rbl);
 
   for (auto& kv : S.midi_map) {
     char key[64], val[32];
@@ -157,6 +162,12 @@ static void LoadCellMemory() {
   buf[0] = 0;
   GetProjExtState(nullptr, kExt, "CellCount", buf, sizeof(buf));
   const int count = atoi(buf);
+
+  char rbl[32] = {0};
+  GetProjExtState(nullptr, kExt, "RecordBarLength", rbl, sizeof(rbl));
+  S.record_bar_length = rbl[0] ? std::max(1, std::min(16, atoi(rbl))) : 2;
+  if (rbl[0] && atoi(rbl) == 0) S.record_bar_length = 2;
+
   if (count > 0) {
     S.staged.clear();
     for (int i = 1; i <= count; ++i) {
@@ -403,18 +414,15 @@ static void Launch4Visible() {
   Undo_EndBlock("Console Launch 4", -1);
 }
 
-// Extends/truncates the item(s) on `tr` that cover play_pos so they end on bar_end.
-static void SetItemsEndAtBar(MediaTrack* tr, double play_pos, double bar_end, bool first_only) {
+// Items on `tr` covering play_pos are made to end on bar_end (never before play_pos).
+static void TrimCoveringItems(MediaTrack* tr, double play_pos, double bar_end) {
   const int n = CountTrackMediaItems(tr);
   for (int i = 0; i < n; ++i) {
     MediaItem* item = GetTrackMediaItem(tr, i);
     const double i_start = GetMediaItemInfo_Value(item, "D_POSITION");
     const double i_end = i_start + GetMediaItemInfo_Value(item, "D_LENGTH");
-    if (play_pos >= i_start && (first_only ? play_pos <= i_end : play_pos < i_end)) {
-      const double new_len = std::max(bar_end - i_start, play_pos - i_start);
-      SetMediaItemInfo_Value(item, "D_LENGTH", new_len);
-      if (first_only) break;
-    }
+    if (i_start <= play_pos && i_end > play_pos)
+      SetMediaItemInfo_Value(item, "D_LENGTH", std::max(bar_end - i_start, play_pos - i_start));
   }
 }
 
@@ -424,11 +432,29 @@ void StopCell(MediaTrack* tr, const std::string& guid) {
   Staged& st = it->second;
 
   if (st.item_len && *st.item_len > 0) {
-    const double play_pos = GetPlayPosition();
-    SetItemsEndAtBar(tr, play_pos, BarEndAfter(play_pos), true);
+    // v4.5: same reference point LaunchClip uses (play position while playing,
+    // edit cursor while stopped).
+    const double ref_pos = IsPlaying() ? GetPlayPosition() : GetCursorPosition();
+    for (int i = CountTrackMediaItems(tr) - 1; i >= 0; --i) {
+      MediaItem* item = GetTrackMediaItem(tr, i);
+      const double i_start = GetMediaItemInfo_Value(item, "D_POSITION");
+      const double i_end = i_start + GetMediaItemInfo_Value(item, "D_LENGTH");
+      if (i_start > ref_pos) {
+        // Queued for a later bar but never reached (rapid launch/stop):
+        // nothing audible to keep, so delete it instead of orphaning it.
+        DeleteTrackMediaItem(tr, item);
+      } else if (ref_pos >= i_start && ref_pos <= i_end) {
+        // Playing: keep what was heard, trim the unplayed remainder to the bar end.
+        SetMediaItemInfo_Value(item, "D_LENGTH",
+                               std::max(BarEndAfter(ref_pos) - i_start, ref_pos - i_start));
+      }
+      // else: fully in the past - already played, leave it.
+    }
+    UpdateArrange();
   }
   st.last_end.reset();
   st.item_len.reset();
+  st.native_end.reset();
   st.stopped = true;
 }
 
@@ -513,8 +539,8 @@ static void HandleTransportStop() {
     const int stop_m = MeasureAt(play_pos);
     const double stop_bar_start = MeasureStart(stop_m);
 
-    // TIMING: a bar-quantised stop fires a few ms *after* the bar line. The Lua
-    // script then saw "play_pos > bar_start + 0.001" and pushed everything one
+    // TIMING: a bar-quantised stop fires a few ms *after* the bar line; the Lua
+    // then saw "play_pos > bar_start + 0.001" and pushed the cursor/items one
     // bar further. When the stop was quantised we know the intended bar line.
     const bool quantized = S.quantized_stop_bar.has_value();
     double bar_end_time;
@@ -526,10 +552,23 @@ static void HandleTransportStop() {
     for (auto& kv : S.staged) {
       Staged& st = kv.second;
       if (st.is_looping && !st.stopped) {
-        // (items were already trimmed to the bar line when the stop was queued)
-        if (!quantized) {
-          MediaTrack* tr = FindTrackByGuid(kv.first);
-          if (tr) SetItemsEndAtBar(tr, play_pos, bar_end_time, false);
+        MediaTrack* tr = FindTrackByGuid(kv.first);
+        if (tr) {
+          for (int i = CountTrackMediaItems(tr) - 1; i >= 0; --i) {
+            MediaItem* item = GetTrackMediaItem(tr, i);
+            const double i_start = GetMediaItemInfo_Value(item, "D_POSITION");
+            const double i_end = i_start + GetMediaItemInfo_Value(item, "D_LENGTH");
+            if (quantized) {
+              // covering items were already trimmed when the stop was queued;
+              // anything queued for the stop bar or later was never heard
+              if (i_start >= bar_end_time - 0.001) DeleteTrackMediaItem(tr, item);
+            } else if (i_start > play_pos) {
+              DeleteTrackMediaItem(tr, item);  // scheduled ahead, never reached (v4.5)
+            } else if (i_start <= play_pos && i_end > play_pos) {
+              SetMediaItemInfo_Value(item, "D_LENGTH",
+                                     std::max(bar_end_time - i_start, play_pos - i_start));
+            }
+          }
         }
         st.last_end.reset();
         st.item_len.reset();
@@ -540,11 +579,9 @@ static void HandleTransportStop() {
 
     SetEditCurPos(bar_end_time, true, false);
 
-    if (S.pending_record_start) {
-      SetMediaTrackInfo_Value(S.pending_record_start->track, "I_RECARM", 0);
-      S.pending_record_start.reset();
-    }
-    S.pending_record_stop.reset();
+    // transport genuinely stopped mid-recording: cancel cleanly (v4.5)
+    CancelActiveRecording();
+    UpdateArrange();
   } else if (S.prev_play_state == 0 && curr == 1) {
     for (auto& kv : S.staged) {
       Staged& st = kv.second;
@@ -567,9 +604,9 @@ static void HandleTransportStop() {
 }
 
 // Queue a transport stop on the next bar line.
-// TIMING: items are trimmed to that bar line *now* (sample accurate) instead of
-// when the transport finally stops, so audio ends on the bar even though the
-// Stop command itself can only be issued on the main thread.
+// TIMING: items are trimmed to that bar line (and anything queued at/after it is
+// removed) *now*, so audio ends sample-accurately on the bar even though the Stop
+// command itself can only be issued from the main thread.
 static void QueueTransportStop() {
   const double play_pos = GetPlayPosition();
   const double bar_end = BarEndAfter(play_pos);
@@ -578,184 +615,195 @@ static void QueueTransportStop() {
     Staged& st = kv.second;
     if (!st.is_looping || st.stopped) continue;
     MediaTrack* tr = FindTrackByGuid(kv.first);
-    if (tr) SetItemsEndAtBar(tr, play_pos, bar_end, false);
+    if (tr) {
+      for (int i = CountTrackMediaItems(tr) - 1; i >= 0; --i) {
+        MediaItem* item = GetTrackMediaItem(tr, i);
+        if (GetMediaItemInfo_Value(item, "D_POSITION") >= bar_end - 0.001)
+          DeleteTrackMediaItem(tr, item);
+      }
+      TrimCoveringItems(tr, play_pos, bar_end);
+    }
     st.native_end.reset();  // stop the loop engine from re-extending the item
   }
   UpdateArrange();
 }
 
 // ---------------------------------------------------------------------------
-// Recording
+// Recording (v4.5: fixed-length quantised record, length from the slider)
 // ---------------------------------------------------------------------------
+static const int kAutoPunchCmd = 40076;  // Record mode: time selection auto-punch (toggle)
+static const int kRepeatCmd = 1068;      // Transport: toggle repeat
+
+static void RestoreRecordToggles() {
+  if (S.saved_repeat_state == 1 && GetToggleCommandState(kRepeatCmd) == 0) Main_OnCommand(kRepeatCmd, 0);
+  S.saved_repeat_state.reset();
+  if (S.saved_auto_punch_state == 1 && GetToggleCommandState(kAutoPunchCmd) == 0)
+    Main_OnCommand(kAutoPunchCmd, 0);
+  S.saved_auto_punch_state.reset();
+}
+
+static void CancelActiveRecording() {
+  if (!S.is_recording_active) return;
+  if (S.recording_session && S.recording_session->track &&
+      ValidatePtr(S.recording_session->track, "MediaTrack*"))
+    SetMediaTrackInfo_Value(S.recording_session->track, "I_RECARM", 0);
+  RestoreRecordToggles();
+  Main_OnCommand(40635, 0);  // Time selection: remove time selection (as v4.5)
+  S.is_recording_active = false;
+  S.recording_session.reset();
+}
+
 static void RecordAutoPunch() {
   MediaTrack* sel = GetSelectedTrack(nullptr, 0);
   if (!sel) return;
 
-  if (!S.is_recording_active && !S.pending_record_start) {
+  if (!S.is_recording_active) {
+    const double start_time = GetNextQuantizedTime();
+    const int m = MeasureAt(start_time + 0.0005);
+    const double end_time = MeasureStart(m + S.record_bar_length);
+
     Undo_BeginBlock();
     SetMediaTrackInfo_Value(sel, "I_RECARM", 1);
-    Main_OnCommand(40252, 0);  // Record: set record mode to normal
+    SetOnlyTrackSelected(sel);
 
-    const bool playing = IsPlaying();
-    const double start_time = GetNextQuantizedTime();
-
-    if (!playing) {
-      SetEditCurPos(start_time, false, false);
-      Main_OnCommand(1013, 0);  // Transport: Record
-      S.prev_play_state = 1;
-      S.is_recording_active = true;
-      RecordSession rs;
-      rs.track = sel;
-      rs.track_guid = TrackGuid(sel);
-      rs.start_time = start_time;
-      S.recording_session = rs;
+    if (GetToggleCommandState(kRepeatCmd) == 1) {  // force Repeat off
+      S.saved_repeat_state = 1;
+      Main_OnCommand(kRepeatCmd, 0);
     } else {
-      PendingRecordStart p;
-      p.track = sel;
-      p.track_guid = TrackGuid(sel);
-      p.start_time = start_time;
-      S.pending_record_start = p;
+      S.saved_repeat_state = 0;
     }
-    Undo_EndBlock("Console Record Start", -1);
-  } else {
-    if (S.pending_record_start) {
-      SetMediaTrackInfo_Value(S.pending_record_start->track, "I_RECARM", 0);
-      S.pending_record_start.reset();
-    } else if (S.recording_session) {
-      if (S.pending_record_stop) {
-        // second press while waiting on a bar line means "now, not later"
-        if (IsRecordingState()) Main_OnCommand(1013, 0);
-        S.recording_session->manual_stop = true;
-        S.recording_session->completion_time = Now();
-        S.recording_session->planned_stop.reset();
-        S.pending_record_stop.reset();
-      } else {
-        const double ref = std::max(GetPlayPosition(), S.recording_session->start_time);
-        S.pending_record_stop = MeasureStart(MeasureAt(ref + 0.0005) + 1);
-      }
+    if (GetToggleCommandState(kAutoPunchCmd) == 1) {  // force auto-punch off
+      S.saved_auto_punch_state = 1;
+      Main_OnCommand(kAutoPunchCmd, 0);
+    } else {
+      S.saved_auto_punch_state = 0;
     }
-  }
-}
 
-static void CheckPendingRecordStart() {
-  if (!S.pending_record_start) return;
-  if (!IsPlaying()) return;
-  // TIMING: start slightly *before* the bar line; the take is trimmed to the
-  // exact bar line on completion, so the loop is aligned to the grid instead of
-  // starting up to one timer tick late.
-  if (GetPlayPosition() >= S.pending_record_start->start_time - kRecordStartLead) {
-    Main_OnCommand(1013, 0);
-    S.is_recording_active = true;
     RecordSession rs;
-    rs.track = S.pending_record_start->track;
-    rs.track_guid = S.pending_record_start->track_guid;
-    rs.start_time = S.pending_record_start->start_time;
-    S.recording_session = rs;
-    S.pending_record_start.reset();
-  }
-}
+    rs.track = sel;
+    rs.track_guid = TrackGuid(sel);
+    rs.start_time = start_time;
+    rs.end_time = end_time;
+    rs.waiting_to_start = true;
 
-static void CheckPendingRecordStop() {
-  if (!S.pending_record_stop) return;
-  if (!IsRecordingState() || !S.recording_session) {
-    S.pending_record_stop.reset();
-    return;
-  }
-  if (GetPlayPosition() >= *S.pending_record_stop + kRecordStopGuard) {
-    Main_OnCommand(1013, 0);
-    S.recording_session->manual_stop = true;
-    S.recording_session->completion_time = Now();
-    S.recording_session->planned_stop = *S.pending_record_stop;
-    S.pending_record_stop.reset();
+    if (!IsPlaying()) {
+      // TIMING: start the transport just before the bar line so recording is
+      // already running when the bar arrives (trimmed to the exact bar later).
+      const double pre = start_time - kRecordStartLead;
+      SetEditCurPos(pre >= 0.0 ? pre : start_time, false, false);
+      Main_OnCommand(1007, 0);  // Play
+    }
+
+    S.is_recording_active = true;
+    S.recording_session = rs;
+    Undo_EndBlock("Console Quantized Record Arm", -1);
+  } else if (S.recording_session) {
+    RecordSession& rs = *S.recording_session;
+    if (rs.waiting_to_start) {
+      CancelActiveRecording();  // pressed again while cueing: cancel
+    } else if (!rs.manual_stop) {
+      // Stop on the next bar line (v4.5 stopped instantly, which left an item
+      // longer than the audio it held). Never extends past the set length.
+      const double ref = std::max(GetPlayPosition(), rs.start_time);
+      const double stop_bar = MeasureStart(MeasureAt(ref + 0.0005) + 1);
+      if (stop_bar < rs.end_time) rs.end_time = stop_bar;
+      rs.manual_stop = true;
+    }
   }
 }
 
 static void CheckRecordingComplete() {
   if (!S.is_recording_active || !S.recording_session) return;
-  if (!S.recording_session->manual_stop) return;
+  RecordSession& rs = *S.recording_session;
+  const double play_pos = GetPlayPosition();
 
-  if (!S.recording_session->completion_time) {
-    S.recording_session->completion_time = Now();
-    return;
+  // PHASE 1: start recording. TIMING: slightly *before* the bar line.
+  if (rs.waiting_to_start) {
+    if (play_pos >= rs.start_time - kRecordStartLead) {
+      rs.waiting_to_start = false;
+      if (!IsRecordingState()) Main_OnCommand(1013, 0);  // Transport: Record
+    } else {
+      return;
+    }
   }
-  if (Now() - *S.recording_session->completion_time < kRecordSettle) return;
+
+  // PHASE 2: stop at the end bar (guard keeps the media past the bar line).
+  if (play_pos < rs.end_time + kRecordStopGuard) return;
 
   Undo_BeginBlock();
-
-  const RecordSession rs = *S.recording_session;
   if (IsRecordingState()) Main_OnCommand(1013, 0);
 
-  if (rs.track && ValidatePtr(rs.track, "MediaTrack*")) {
-    SetOnlyTrackSelected(rs.track);
+  const RecordSession done = rs;
+  MediaTrack* track = done.track;
+  if (track && ValidatePtr(track, "MediaTrack*")) {
+    SetMediaTrackInfo_Value(track, "I_RECARM", 0);
+    SetOnlyTrackSelected(track);
 
-    MediaItem* item = GetSelectedMediaItem(nullptr, 0);
-    if (item) {
-      MediaItem_Take* take0 = GetActiveTake(item);
-      const double pos = GetMediaItemInfo_Value(item, "D_POSITION");
-      const double len = GetMediaItemInfo_Value(item, "D_LENGTH");
-      const double item_end = pos + len;
-
-      // Whole number of bars, measured on the bar grid.
-      // (Lua read TimeMap2_timeToBeats' *second* return - the measure number -
-      //  as if it were beats, so the bar count and end time were wrong for
-      //  anything not starting at bar 1; this uses real measures.)
-      const double grid_start = rs.start_time;
-      const int m0 = MeasureAt(grid_start + 0.0005);
-      int bars;
-      if (rs.planned_stop) {
-        bars = std::max(1, MeasureAt(*rs.planned_stop + 0.0005) - m0);
-      } else {
-        const int me = MeasureAt(std::max(item_end, grid_start) - 0.001);
-        bars = std::max(1, me - m0 + 1);
+    // the new item: nearest to the start (an older loop covering the region must not win)
+    MediaItem* target = nullptr;
+    double best = 0.5;
+    const int n = CountTrackMediaItems(track);
+    for (int i = 0; i < n; ++i) {
+      MediaItem* item = GetTrackMediaItem(track, i);
+      const double d = std::fabs(GetMediaItemInfo_Value(item, "D_POSITION") - done.start_time);
+      if (d < best) { best = d; target = item; }
+    }
+    if (!target) {
+      for (int i = 0; i < n; ++i) {
+        MediaItem* item = GetTrackMediaItem(track, i);
+        const double p = GetMediaItemInfo_Value(item, "D_POSITION");
+        if (p <= done.start_time && p + GetMediaItemInfo_Value(item, "D_LENGTH") >= done.end_time) {
+          target = item;
+          break;
+        }
       }
-      const double new_end_time = MeasureStart(m0 + bars);
+    }
 
-      // TIMING: recording began slightly before the bar line - trim the take
-      // start onto the exact bar line (non-destructive), so the glued loop file
-      // starts exactly on the grid.
-      double new_pos = pos;
-      if (take0 && pos < grid_start - 1e-6) {
-        const double shift = grid_start - pos;
-        double rate = GetMediaItemTakeInfo_Value(take0, "D_PLAYRATE");
-        if (rate <= 0) rate = 1.0;
-        SetMediaItemTakeInfo_Value(take0, "D_STARTOFFS",
-                                   GetMediaItemTakeInfo_Value(take0, "D_STARTOFFS") + shift * rate);
-        SetMediaItemInfo_Value(item, "D_POSITION", grid_start);
-        new_pos = grid_start;
-      }
-      SetMediaItemInfo_Value(item, "D_LENGTH", new_end_time - new_pos);
-      Main_OnCommand(41385, 0);  // same action the Lua script runs here
+    if (target) {
+      const double item_pos = done.start_time;
+      const double item_len = done.end_time - done.start_time;
+      const double rec_pos = GetMediaItemInfo_Value(target, "D_POSITION");
 
-      if (!ValidatePtr2(nullptr, item, "MediaItem*")) item = GetSelectedMediaItem(nullptr, 0);
-      MediaItem_Take* take = item ? GetActiveTake(item) : nullptr;
+      MediaItem_Take* take = GetActiveTake(target);
       if (take) {
+        // TIMING: recording began before the bar line - trim the take start onto it.
+        double offs = 0.0;
+        if (rec_pos < item_pos - 1e-6) {
+          double rate = GetMediaItemTakeInfo_Value(take, "D_PLAYRATE");
+          if (rate <= 0) rate = 1.0;
+          offs = (item_pos - rec_pos) * rate;
+        }
+        SetMediaItemInfo_Value(target, "D_POSITION", item_pos);
+        SetMediaItemTakeInfo_Value(take, "D_STARTOFFS", offs);
+
         char path[4096] = {0};
         GetMediaSourceFileName(GetMediaItemTake_Source(take), path, sizeof(path));
         const char* tn = GetTakeName(take);
-        const double actual_len = GetMediaItemInfo_Value(item, "D_LENGTH");
+
+        const double native_span = item_len * kLoopRepeatCount;
+        SetMediaItemInfo_Value(target, "B_LOOPSRC", 1);
+        SetMediaItemInfo_Value(target, "D_LENGTH", native_span);
 
         Staged st;
         st.path = path;
-        st.name = tn ? tn : "";
+        st.name = (tn && *tn) ? tn : "Recorded Loop";
         st.is_looping = true;
-        st.item_len = actual_len;
-        st.stopped = true;
-        st.current_item = item;
-        S.staged[rs.track_guid] = st;
+        st.item_len = item_len;
+        st.last_end = item_pos + native_span;
+        st.native_end = item_pos + native_span;  // keep extending like launched loops
+        st.stopped = false;
+        st.current_item = target;
+        S.staged[done.track_guid] = st;
         SaveCellMemory();
-        S.flash_id = 2;
-        S.flash_time = Now();
-
-        LaunchClip(rs.track, rs.track_guid);
       }
     }
-    SetMediaTrackInfo_Value(rs.track, "I_RECARM", 0);
   }
 
+  RestoreRecordToggles();
   S.is_recording_active = false;
   S.recording_session.reset();
+  Undo_EndBlock("Console Quantized Record Finish", -1);
   UpdateArrange();
-  Undo_EndBlock("Console Record Complete", -1);
 }
 
 // ---------------------------------------------------------------------------
@@ -886,8 +934,6 @@ static void DetectProjectChange() {
   // Project tab switched while open: reload that project's cells/MIDI map.
   S.staged.clear();
   S.midi_map.clear();
-  S.pending_record_start.reset();
-  S.pending_record_stop.reset();
   S.pending_transport_stop.reset();
   S.quantized_stop_bar.reset();
   S.recording_session.reset();
@@ -909,8 +955,6 @@ void Engine_Tick() {
   HandleTransportStop();
   ValidateStagedItems();
   RunLoopEngine();
-  CheckPendingRecordStart();
-  CheckPendingRecordStop();
   CheckRecordingComplete();
   CheckPendingTransportStop();
 
