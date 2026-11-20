@@ -141,6 +141,15 @@ void SaveCellMemory() {
     SetProjExtState(nullptr, kExt, key, st.name.c_str());
     snprintf(key, sizeof(key), "Cell_%d_loop", count);
     SetProjExtState(nullptr, kExt, key, st.is_looping ? "1" : "0");
+    if (st.loop_len) {  // recorded loops (new keys; older projects simply don't have them)
+      char v[64];
+      snprintf(key, sizeof(key), "Cell_%d_len", count);
+      snprintf(v, sizeof(v), "%.9f", *st.loop_len);
+      SetProjExtState(nullptr, kExt, key, v);
+      snprintf(key, sizeof(key), "Cell_%d_off", count);
+      snprintf(v, sizeof(v), "%.9f", st.src_offset.value_or(0.0));
+      SetProjExtState(nullptr, kExt, key, v);
+    }
   }
   char cnt[32];
   snprintf(cnt, sizeof(cnt), "%d", count);
@@ -186,6 +195,15 @@ static void LoadCellMemory() {
         st.path = path;
         st.name = name;
         st.is_looping = (strcmp(loop, "1") == 0);
+        char lenv[64] = {0}, offv[64] = {0};
+        snprintf(key, sizeof(key), "Cell_%d_len", i);
+        GetProjExtState(nullptr, kExt, key, lenv, sizeof(lenv));
+        snprintf(key, sizeof(key), "Cell_%d_off", i);
+        GetProjExtState(nullptr, kExt, key, offv, sizeof(offv));
+        if (lenv[0] && atof(lenv) > 0) {
+          st.loop_len = atof(lenv);
+          st.src_offset = atof(offv);
+        }
         S.staged[guid] = st;
       }
     }
@@ -249,6 +267,67 @@ static void ArmLoopItem(Staged& st, const std::string& guid, MediaItem* item, do
   st.current_item = item;
 }
 
+static bool IsRepeatMode(const Staged& st) {
+  return st.is_looping && st.loop_len && *st.loop_len > 0 && !st.path.empty();
+}
+
+// One loop repetition as its own item of exactly loop_len (so the audio ends on the bar
+// no matter how much extra audio the recorded file holds before/after the loop).
+static MediaItem* AddLoopItem(MediaTrack* tr, const Staged& st, double pos) {
+  MediaItem* item = AddMediaItemToTrack(tr);
+  if (!item) return nullptr;
+  MediaItem_Take* take = AddTakeToMediaItem(item);
+  PCM_source* src = take ? PCM_Source_CreateFromFile(st.path.c_str()) : nullptr;
+  if (!take || !src) {
+    DeleteTrackMediaItem(tr, item);
+    return nullptr;
+  }
+  GetSetMediaItemTakeInfo(take, "P_SOURCE", src);  // item takes ownership
+  SetMediaItemInfo_Value(item, "D_POSITION", pos);
+  SetMediaItemInfo_Value(item, "D_LENGTH", *st.loop_len);
+  SetMediaItemInfo_Value(item, "B_LOOPSRC", 0);
+  SetMediaItemTakeInfo_Value(take, "D_STARTOFFS", st.src_offset.value_or(0.0));
+  char nm[1024];
+  snprintf(nm, sizeof(nm), "%s", st.name.c_str());
+  GetSetMediaItemTakeInfo_String(take, "P_NAME", nm, true);
+  UpdateItemInProject(item);
+  return item;
+}
+
+// Adds `count` consecutive repetitions starting at `from`; returns how many were created.
+static int AppendRepeats(MediaTrack* tr, const Staged& st, double from, int count, MediaItem** last) {
+  int made = 0;
+  for (int i = 0; i < count; ++i) {
+    MediaItem* it = AddLoopItem(tr, st, from + i * *st.loop_len);
+    if (!it) break;
+    if (last) *last = it;
+    ++made;
+  }
+  return made;
+}
+
+// Places a loop on `tr` at `target` and arms the cell state (plain file or repeat-mode).
+static bool PlaceLoop(MediaTrack* tr, const std::string& guid, Staged& st, double target) {
+  if (IsRepeatMode(st)) {
+    SetOnlyTrackSelected(tr);
+    SetEditCurPos(target, false, false);
+    MediaItem* last = nullptr;
+    const int made = AppendRepeats(tr, st, target, kLoopRepeatCount, &last);
+    if (made == 0) return false;
+    st.item_len = *st.loop_len;
+    st.last_end = target + *st.loop_len;
+    st.stopped = false;
+    S.last_launched_guid = guid;
+    st.native_end = target + *st.loop_len * made;
+    st.current_item = last;
+    return true;
+  }
+  MediaItem* item = InsertClipAt(tr, st.path, target);
+  if (!item) return false;
+  ArmLoopItem(st, guid, item, target);
+  return true;
+}
+
 // ---------------------------------------------------------------------------
 // Loop engine / validation
 // ---------------------------------------------------------------------------
@@ -262,23 +341,32 @@ static void RunLoopEngine() {
       while (play_pos > *st.last_end) *st.last_end += *st.item_len;
     }
 
-    if (st.is_looping && st.native_end && !st.stopped && st.current_item && st.item_len &&
-        *st.item_len > 0) {
-      if (play_pos > (*st.native_end - kLoopLookahead)) {
-        MediaTrack* tr = FindTrackByGuid(kv.first);
-        const bool muted = tr && GetMediaTrackInfo_Value(tr, "B_MUTE") == 1;
-        if (tr && !muted) {
-          if (ValidatePtr2(nullptr, st.current_item, "MediaItem*")) {
-            const double i_start = GetMediaItemInfo_Value(st.current_item, "D_POSITION");
-            const double i_len = GetMediaItemInfo_Value(st.current_item, "D_LENGTH");
-            const double new_len = i_len + (*st.item_len * kLoopRepeatCount);
-            SetMediaItemInfo_Value(st.current_item, "D_LENGTH", new_len);
-            st.native_end = i_start + new_len;
-          } else {
-            st.native_end.reset();
-            st.current_item = nullptr;
-          }
-        }
+    if (!(st.is_looping && st.native_end && !st.stopped && st.item_len && *st.item_len > 0)) continue;
+    if (play_pos <= (*st.native_end - kLoopLookahead)) continue;
+
+    MediaTrack* tr = FindTrackByGuid(kv.first);
+    const bool muted = tr && GetMediaTrackInfo_Value(tr, "B_MUTE") == 1;
+    if (!tr || muted) continue;
+
+    if (IsRepeatMode(st)) {
+      MediaItem* last = nullptr;
+      const int made = AppendRepeats(tr, st, *st.native_end, kLoopRepeatCount, &last);
+      if (made > 0) {
+        *st.native_end += *st.loop_len * made;
+        st.current_item = last;
+      } else {
+        st.native_end.reset();
+      }
+    } else if (st.current_item) {
+      if (ValidatePtr2(nullptr, st.current_item, "MediaItem*")) {
+        const double i_start = GetMediaItemInfo_Value(st.current_item, "D_POSITION");
+        const double i_len = GetMediaItemInfo_Value(st.current_item, "D_LENGTH");
+        const double new_len = i_len + (*st.item_len * kLoopRepeatCount);
+        SetMediaItemInfo_Value(st.current_item, "D_LENGTH", new_len);
+        st.native_end = i_start + new_len;
+      } else {
+        st.native_end.reset();
+        st.current_item = nullptr;
       }
     }
   }
@@ -352,8 +440,7 @@ void LaunchClip(MediaTrack* tr, const std::string& guid) {
 
   // TIMING: insert first, start the transport afterwards. The Lua script
   // started playback and then inserted, which races the play head.
-  MediaItem* item = InsertClipAt(tr, st.path, target_time);
-  if (item) ArmLoopItem(st, guid, item, target_time);
+  PlaceLoop(tr, guid, st, target_time);
 
   if (!was_playing) {
     SetEditCurPos(target_time, false, false);
@@ -400,8 +487,7 @@ static void Launch4Visible() {
     const bool already_playing = st.last_end && st.is_looping && !st.stopped;
     if (st.path.empty() || already_playing) continue;
 
-    MediaItem* item = InsertClipAt(tr, st.path, sync_position);
-    if (item) ArmLoopItem(st, guid, item, sync_position);
+    PlaceLoop(tr, guid, st, sync_position);
   }
 
   if (!was_playing) {
@@ -511,6 +597,8 @@ void CopyCellTo(const std::string& src_guid, const std::string& dst_guid) {
   st.path = it->second.path;
   st.name = it->second.name;
   st.is_looping = it->second.is_looping;
+  st.loop_len = it->second.loop_len;
+  st.src_offset = it->second.src_offset;
   S.staged[dst_guid] = st;
   SaveCellMemory();
 }
@@ -780,19 +868,33 @@ static void CheckRecordingComplete() {
         GetMediaSourceFileName(GetMediaItemTake_Source(take), path, sizeof(path));
         const char* tn = GetTakeName(take);
 
-        const double native_span = item_len * kLoopRepeatCount;
-        SetMediaItemInfo_Value(target, "B_LOOPSRC", 1);
-        SetMediaItemInfo_Value(target, "D_LENGTH", native_span);
-
         Staged st;
         st.path = path;
         st.name = (tn && *tn) ? tn : "Recorded Loop";
         st.is_looping = true;
         st.item_len = item_len;
-        st.last_end = item_pos + native_span;
-        st.native_end = item_pos + native_span;  // keep extending like launched loops
         st.stopped = false;
+        st.last_end = item_pos + item_len;
         st.current_item = target;
+
+        // TIMING: the recorded file runs a little past the end bar. The recorded item
+        // becomes repetition #1 with a length of exactly the bar count, and the following
+        // repetitions are separate items of the same length, so every repeat starts and
+        // ends on the bar line (looping the source would repeat at the *file* length).
+        SetMediaItemInfo_Value(target, "B_LOOPSRC", 0);
+        SetMediaItemInfo_Value(target, "D_LENGTH", item_len);
+        if (path[0]) {
+          st.loop_len = item_len;
+          st.src_offset = offs;
+          MediaItem* last = nullptr;
+          const int made = AppendRepeats(track, st, item_pos + item_len, kLoopRepeatCount, &last);
+          st.native_end = item_pos + item_len * (1 + made);
+          if (last) st.current_item = last;
+        } else {  // not file-backed: fall back to looping the source as before
+          SetMediaItemInfo_Value(target, "B_LOOPSRC", 1);
+          SetMediaItemInfo_Value(target, "D_LENGTH", item_len * kLoopRepeatCount);
+          st.native_end = item_pos + item_len * kLoopRepeatCount;
+        }
         S.staged[done.track_guid] = st;
         SaveCellMemory();
       }
@@ -839,6 +941,14 @@ void Engine_HandleMidiValue(int val) {
   }
 }
 
+// Make REAPER's track list/arrange show a track add/remove immediately (the API
+// doesn't refresh them by itself) and move our view without waiting for the next tick.
+static void RefreshTrackViews() {
+  TrackList_AdjustWindows(false);
+  UpdateArrange();
+  AutoScroll();
+}
+
 void Engine_DoAction(int id) {
   if (!S.active) return;
   S.flash_id = id;
@@ -878,14 +988,19 @@ void Engine_DoAction(int id) {
       snprintf(name, sizeof(name), "Track %d", count + 1);
       GetSetMediaTrackInfo_String(nt, "P_NAME", name, true);
       SetOnlyTrackSelected(nt);
+      RefreshTrackViews();
       break;
     }
     case 2: if (sel) GrabClip(sel, TrackGuid(sel)); break;
     case 3: Launch4Visible(); break;
-    case 4: Main_OnCommand(40286, 0); break;  // Track: Go to previous track
+    case 4: Main_OnCommand(40286, 0); AutoScroll(); break;  // Track: Go to previous track
     case 5: {
       const int count = CountTracks(nullptr);
-      if (count > 0) DeleteTrack(GetTrack(nullptr, count - 1));
+      if (count > 0) {
+        DeleteTrack(GetTrack(nullptr, count - 1));
+        S.scroll_y = ClampScroll(S.scroll_y);
+        RefreshTrackViews();
+      }
       break;
     }
     case 6:
@@ -895,7 +1010,7 @@ void Engine_DoAction(int id) {
       }
       break;
     case 7: RecordAutoPunch(); break;
-    case 8: Main_OnCommand(40285, 0); break;  // Track: Go to next track
+    case 8: Main_OnCommand(40285, 0); AutoScroll(); break;  // Track: Go to next track
     case 9: Main_OnCommand(40042, 0); break;  // Go to start of project
     case 10:
       if (IsPlaying()) {

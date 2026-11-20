@@ -70,8 +70,10 @@ bool OnCommand2(KbdSectionInfo*, int command, int val, int /*valhw*/, int /*relm
       UI_Toggle();
     } else if (a.kind == kMidiInput) {
       Engine_HandleMidiValue(val);
+      UI_Redraw();
     } else if (S.active) {
       Engine_DoAction(a.kind);
+      UI_Redraw();
     }
     return true;
   }

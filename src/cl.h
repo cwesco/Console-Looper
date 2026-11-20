@@ -46,6 +46,10 @@ struct Staged {
   std::optional<double> item_len;
   std::optional<double> last_end;
   std::optional<double> native_end;
+  // Set for recorded loops: the loop is [src_offset, src_offset+loop_len) of `path`, placed as
+  // back-to-back items of exactly loop_len (the recorded file has pre-roll/tail around it).
+  std::optional<double> src_offset;
+  std::optional<double> loop_len;
   MediaItem* current_item = nullptr;
 };
 

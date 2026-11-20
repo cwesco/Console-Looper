@@ -11,7 +11,8 @@
 #include <vector>
 
 struct MTrack; 
-struct MItem { double pos=0,len=0,startoffs=0; bool sel=false,loop=false; std::string path; MTrack* tr=nullptr; };
+struct Src { std::string path; };
+struct MItem { double pos=0,len=0,startoffs=0; bool sel=false,loop=false; Src src; MTrack* tr=nullptr; };
 struct MTrack { GUID g; std::string name; std::vector<MItem*> items; bool arm=false; };
 
 static std::vector<MTrack*> g_tracks;
@@ -30,13 +31,19 @@ static MTrack* T(MediaTrack* p){ return (MTrack*)p; }
 
 static void finalize_record() {
   if (!g_rec_track) return;
-  MItem* it = new MItem; it->pos = g_rec_start; it->len = g_play_pos - g_rec_start; it->path = "rec.wav"; it->sel = true; it->tr = g_rec_track;
+  MItem* it = new MItem; it->pos = g_rec_start; it->len = g_play_pos - g_rec_start; it->src.path = "rec.wav"; it->sel = true; it->tr = g_rec_track;
   for (auto* o : g_rec_track->items) o->sel = false;
   g_rec_track->items.push_back(it); g_rec_track = nullptr;
 }
 
 int main() {
   // ---- mock API ----
+  AddMediaItemToTrack = [](MediaTrack* t)->MediaItem*{ MItem* it=new MItem; it->tr=T(t); T(t)->items.push_back(it); return (MediaItem*)it; };
+  AddTakeToMediaItem = [](MediaItem* i)->MediaItem_Take*{ return (MediaItem_Take*)i; };
+  PCM_Source_CreateFromFile = [](const char* f)->PCM_source*{ Src* s=new Src; s->path=f; return (PCM_source*)s; };
+  GetSetMediaItemTakeInfo = [](MediaItem_Take* k, const char* p, void* v)->void*{ if(!strcmp(p,"P_SOURCE")) ((MItem*)k)->src = *(Src*)v; return nullptr; };
+  GetSetMediaItemTakeInfo_String = [](MediaItem_Take*, const char*, char*, bool){ return true; };
+  UpdateItemInProject = [](MediaItem*){};
   ColorFromNative = [](int, int* r, int* g, int* b){ *r=*g=*b=0; };
   CountTrackMediaItems = [](MediaTrack* t){ return (int)T(t)->items.size(); };
   CountTracks = [](ReaProject*){ return (int)g_tracks.size(); };
@@ -48,8 +55,8 @@ int main() {
   GetCursorPosition = [](){ return g_cursor; };
   GetMediaItemInfo_Value = [](MediaItem* i, const char* k){ MItem* m=I(i); if(!strcmp(k,"D_POSITION"))return m->pos; if(!strcmp(k,"D_LENGTH"))return m->len; return 0.0; };
   GetMediaItemTakeInfo_Value = [](MediaItem_Take* t, const char* k){ MItem* m=(MItem*)t; if(!strcmp(k,"D_STARTOFFS"))return m->startoffs; if(!strcmp(k,"D_PLAYRATE"))return 1.0; return 0.0; };
-  GetMediaItemTake_Source = [](MediaItem_Take* t)->PCM_source*{ return (PCM_source*)t; };
-  GetMediaSourceFileName = [](PCM_source* s, char* b, int n){ snprintf(b,n,"%s",((MItem*)s)->path.c_str()); };
+  GetMediaItemTake_Source = [](MediaItem_Take* t)->PCM_source*{ return (PCM_source*)&((MItem*)t)->src; };
+  GetMediaSourceFileName = [](PCM_source* s, char* b, int n){ snprintf(b,n,"%s",((Src*)s)->path.c_str()); };
   GetMediaTrackInfo_Value = [](MediaTrack*, const char*){ return 0.0; };
   GetToggleCommandState = [](int){ return 0; };
   GetPlayPosition = [](){ return g_play_pos; };
@@ -64,13 +71,13 @@ int main() {
   GetTrackMediaItem = [](MediaTrack* t, int i)->MediaItem*{ return (MediaItem*)T(t)->items[i]; };
   GetTrackName = [](MediaTrack* t, char* b, int n){ snprintf(b,n,"%s",T(t)->name.c_str()); return true; };
   GetUserFileNameForRead = [](char*, const char*, const char*){ return false; };
-  InsertMedia = [](const char* f, int)->int{ MItem* it=new MItem; it->pos=g_cursor; it->len=4.0; it->path=f; it->tr=g_seltrack; g_seltrack->items.push_back(it); return 1; };
+  InsertMedia = [](const char* f, int)->int{ MItem* it=new MItem; it->pos=g_cursor; it->len=4.0; it->src.path=f; it->tr=g_seltrack; g_seltrack->items.push_back(it); return 1; };
   InsertTrackAtIndex = [](int, bool){};
   Main_OnCommand = [](int c, int){
     if (c==1007){ g_state=1; g_play_pos=g_cursor; }
     else if (c==1016){ if(g_state&4) finalize_record(); g_state=0; }
     else if (c==1013){ if(g_state&4){ finalize_record(); g_state &= ~4; } else { if(!(g_state&1)){ g_state=5; g_play_pos=g_cursor; g_rec_start=g_cursor; } else { g_state|=4; g_rec_start=g_play_pos; } g_rec_track=g_seltrack; } }
-    else if (c==41385){ for(auto* t:g_tracks) for(auto* i:t->items) if(i->sel) i->path="glued.wav"; }
+    else if (c==41385){ for(auto* t:g_tracks) for(auto* i:t->items) if(i->sel) i->src.path="glued.wav"; }
   };
   SetEditCurPos = [](double t, bool, bool){ g_cursor=t; };
   SetMediaItemInfo_Value = [](MediaItem* i, const char* k, double v){ MItem* m=I(i); if(!strcmp(k,"D_POSITION"))m->pos=v; else if(!strcmp(k,"D_LENGTH"))m->len=v; else if(!strcmp(k,"B_LOOPSRC"))m->loop=v!=0; return true; };
@@ -81,6 +88,7 @@ int main() {
   ShowConsoleMsg = [](const char* m){ printf("  [console] %s", m); };
   TimeMap2_timeToBeats = [](ReaProject*, double t, int* m, int*, double*, int*){ int mm=(int)std::floor(t/2.0); if(m)*m=mm; return (t-mm*2.0)*2.0; };
   TimeMap_GetMeasureInfo = [](ReaProject*, int m, double*, double*, int*, int*, double*){ return m*2.0; };
+  TrackList_AdjustWindows = [](bool){};
   Undo_BeginBlock = [](){}; Undo_EndBlock = [](const char*, int){}; UpdateArrange = [](){};
   ValidatePtr = [](void*, const char*){ return true; };
   ValidatePtr2 = [](ReaProject*, void*, const char*){ return true; };
@@ -157,8 +165,11 @@ int main() {
   { MItem* r=g_tracks[0]->items.front();
     CHECK(NEAR(r->pos,2.0),"item snapped to bar line: pos=%f",r->pos);
     CHECK(NEAR(r->startoffs,0.1),"take offset trims pre-roll: %f",r->startoffs);
-    CHECK(r->loop && NEAR(r->len,40.0),"loop source, native span len=%f",r->len);
-    CHECK(S.staged.count(g0)&&NEAR(*S.staged[g0].item_len,4.0),"cell loop length = 2 bars");
+    CHECK(!r->loop && NEAR(r->len,4.0),"item is exactly 2 bars, no source looping (len=%f)",r->len);
+    CHECK(g_tracks[0]->items.size()==11,"11 back-to-back repetitions (%zu)",g_tracks[0]->items.size());
+    bool ok=true; for(size_t k=0;k<g_tracks[0]->items.size();k++){ MItem* q=g_tracks[0]->items[k]; if(!NEAR(q->pos,2.0+4.0*k)||!NEAR(q->len,4.0)||!NEAR(q->startoffs,0.1)||q->src.path!="rec.wav") ok=false; }
+    CHECK(ok,"every repetition starts/ends on the bar grid with the same trim");
+    CHECK(S.staged.count(g0)&&NEAR(*S.staged[g0].item_len,4.0)&&NEAR(*S.staged[g0].loop_len,4.0)&&NEAR(*S.staged[g0].src_offset,0.1),"cell remembers loop length + offset");
     CHECK(!S.is_recording_active,"session closed"); }
 
   printf("T6: Rec while playing (audible 3.5), manual stop quantises to next bar\n");
@@ -172,8 +183,20 @@ int main() {
   CHECK(S.recording_session->manual_stop && NEAR(S.recording_session->end_time,6.0),"stop quantised to 6.0 (end=%f)",S.recording_session->end_time);
   g_play_pos=6.04; Engine_Tick();
   { MItem* r=g_tracks[0]->items.front();
-    CHECK(NEAR(r->pos,4.0)&&NEAR(r->startoffs,0.09),"pos=%f offs=%f",r->pos,r->startoffs);
+    CHECK(NEAR(r->pos,4.0)&&NEAR(r->startoffs,0.09)&&NEAR(r->len,2.0),"pos=%f offs=%f len=%f",r->pos,r->startoffs,r->len);
     CHECK(S.staged[g0].item_len && NEAR(*S.staged[g0].item_len,2.0),"1-bar loop"); }
+
+  printf("T6b: recorded cell: loop keeps extending, and a relaunch is exact (offset + length, not the raw file)\n");
+  { size_t before=g_tracks[0]->items.size();
+    S.staged[g0].native_end = 4.0+2.0*5;   // pretend the playhead is close to the end of the repeats
+    g_play_pos=4.0+2.0*5-1.0; g_state=1; S.prev_play_state=1; Engine_Tick();
+    CHECK(g_tracks[0]->items.size()==before+10,"10 more repetitions appended (%zu -> %zu)",before,g_tracks[0]->items.size());
+    StopCell((MediaTrack*)g_tracks[0], g0);
+    for(auto* i:g_tracks[0]->items) delete i; g_tracks[0]->items.clear();
+    g_play_pos=1.0; g_cursor=0; g_state=1; S.prev_play_state=1;
+    LaunchClip((MediaTrack*)g_tracks[0], g0);
+    MItem* q=g_tracks[0]->items.front();
+    CHECK(g_tracks[0]->items.size()==10 && NEAR(q->pos,2.0)&&NEAR(q->len,2.0)&&NEAR(q->startoffs,0.09),"relaunch: %zu items, pos=%f len=%f offs=%f",g_tracks[0]->items.size(),q->pos,q->len,q->startoffs); }
 
   printf("T7: press Rec twice while cueing -> cancelled\n");
   for(auto* i:g_tracks[0]->items) delete i; g_tracks[0]->items.clear(); S.staged.clear();
