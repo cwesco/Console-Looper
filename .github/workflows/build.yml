@@ -1,0 +1,44 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  mac:
+    runs-on: macos-14          # Apple Silicon runner; builds a universal arm64+x86_64 dylib
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch REAPER SDK + WDL/SWELL
+        run: ./setup.sh
+
+      - name: Configure
+        run: |
+          # CMakeLists copies the dylib into UserPlugins after building; make sure that folder exists
+          mkdir -p "$HOME/Library/Application Support/REAPER/UserPlugins"
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Check architectures
+        run: lipo -info build/reaper_consolelooper.dylib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reaper_consolelooper-macos
+          path: build/reaper_consolelooper.dylib
+
+  logic-test:                  # runs the mock-REAPER engine test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./setup.sh
+      - name: Build and run mock test
+        run: |
+          g++ -std=c++17 -DSWELL_PROVIDED_BY_APP -DSWELL_DLG_WS_DEFAULT_SCALING=128 \
+              -I src -I vendor/reaper-sdk/sdk -I vendor/reaper-sdk \
+              tests/mock_test.cpp src/engine.cpp -o mock_test
+          ./mock_test
