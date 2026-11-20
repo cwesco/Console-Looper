@@ -12,6 +12,7 @@
 #include "cl.h"
 
 #include <cstdio>
+#include <cstring>
 
 HINSTANCE g_hInst = nullptr;
 
@@ -82,6 +83,25 @@ int OnToggleAction(int command_id) {
   return -1;
 }
 
+
+// Puts "Console Looper" in REAPER's Extensions menu (created via AddExtensionsMainMenu).
+void OnCustomMenu(const char* menuidstr, void* menu, int flag) {
+  if (!menuidstr || strcmp(menuidstr, "Main extensions") != 0 || !menu || !g_cmd_toggle) return;
+  HMENU hm = (HMENU)menu;
+  if (flag == 0) {
+    static char label[] = "Console Looper";
+    MENUITEMINFO mi = {0};
+    mi.cbSize = sizeof(mi);
+    mi.fMask = MIIM_TYPE | MIIM_ID;
+    mi.fType = MFT_STRING;
+    mi.wID = g_cmd_toggle;
+    mi.dwTypeData = label;
+    InsertMenuItem(hm, GetMenuItemCount(hm), TRUE, &mi);
+  } else if (flag == 1) {
+    CheckMenuItem(hm, g_cmd_toggle, MF_BYCOMMAND | (UI_IsOpen() ? MF_CHECKED : MF_UNCHECKED));
+  }
+}
+
 void OnTimer() {
   Engine_Tick();
   if (UI_IsOpen()) UI_Redraw();
@@ -113,6 +133,8 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
 
   rec->Register("hookcommand2", (void*)OnCommand2);
   rec->Register("toggleaction", (void*)OnToggleAction);
+  AddExtensionsMainMenu();
+  rec->Register("hookcustommenu", (void*)OnCustomMenu);
   rec->Register("timer", (void*)OnTimer);
   return 1;
 }

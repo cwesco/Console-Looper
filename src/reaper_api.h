@@ -11,6 +11,7 @@
 #endif
 
 #define REAPERAPI_MINIMAL
+#define REAPERAPI_WANT_AddExtensionsMainMenu
 #define REAPERAPI_WANT_ColorFromNative
 #define REAPERAPI_WANT_CountTrackMediaItems
 #define REAPERAPI_WANT_CountTracks
