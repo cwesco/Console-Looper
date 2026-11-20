@@ -5,49 +5,64 @@ on:
   pull_request:
   workflow_dispatch:
 
-# If your repo root contains a ConsoleLooper/ folder, uncomment this:
-# defaults:
-#   run:
-#     working-directory: ConsoleLooper
-
 jobs:
   mac:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
 
+      - name: Locate project folder
+        id: loc
+        run: |
+          f=$(find . -name setup.sh -not -path './vendor/*' | head -n1)
+          if [ -z "$f" ]; then echo "setup.sh not found in repo"; ls -R | head -50; exit 1; fi
+          echo "dir=$(dirname "$f")" >> "$GITHUB_OUTPUT"
+
       - name: Fetch REAPER SDK + WDL/SWELL
+        working-directory: ${{ steps.loc.outputs.dir }}
         run: |
           sed -i '' 's/\r$//' setup.sh
           sh setup.sh
 
       - name: Configure
+        working-directory: ${{ steps.loc.outputs.dir }}
         run: |
           mkdir -p "$HOME/Library/Application Support/REAPER/UserPlugins"
           cmake -B build -DCMAKE_BUILD_TYPE=Release
 
       - name: Build
+        working-directory: ${{ steps.loc.outputs.dir }}
         run: cmake --build build
 
       - name: Check architectures
+        working-directory: ${{ steps.loc.outputs.dir }}
         run: lipo -info build/reaper_consolelooper.dylib
 
       - uses: actions/upload-artifact@v4
         with:
           name: reaper_consolelooper-macos
-          path: build/reaper_consolelooper.dylib
+          path: ${{ steps.loc.outputs.dir }}/build/reaper_consolelooper.dylib
 
   logic-test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
 
+      - name: Locate project folder
+        id: loc
+        run: |
+          f=$(find . -name setup.sh -not -path './vendor/*' | head -n1)
+          if [ -z "$f" ]; then echo "setup.sh not found in repo"; ls -R | head -50; exit 1; fi
+          echo "dir=$(dirname "$f")" >> "$GITHUB_OUTPUT"
+
       - name: Fetch REAPER SDK + WDL/SWELL
+        working-directory: ${{ steps.loc.outputs.dir }}
         run: |
           sed -i 's/\r$//' setup.sh
           sh setup.sh
 
       - name: Build and run mock test
+        working-directory: ${{ steps.loc.outputs.dir }}
         run: |
           g++ -std=c++17 -DSWELL_PROVIDED_BY_APP -DSWELL_DLG_WS_DEFAULT_SCALING=128 \
               -I src -I vendor/reaper-sdk/sdk -I vendor/reaper-sdk \
