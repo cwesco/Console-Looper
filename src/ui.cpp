@@ -27,7 +27,9 @@ void UI_Recreate(bool docked);
 namespace {
 
 HWND g_hwnd = nullptr;
-int g_mx = 0, g_my = 0;
+int g_mx = 0, g_my = 0;      // mouse, in layout coordinates (client minus origin)
+double g_ox = 0, g_oy = 0;   // layout origin: centres the UI inside a docker
+const int kBlockH = 400;     // layout height incl. the extra-controls panel (docked only)
 bool g_left_down = false;
 
 HFONT g_f14 = nullptr, g_f11 = nullptr, g_f14b = nullptr, g_f16b = nullptr, g_f11b = nullptr, g_f10b = nullptr;
@@ -50,12 +52,13 @@ COLORREF CR(const Col& c) {
   return RGB(q(c.r), q(c.g), q(c.b));
 }
 
-void Fill(HDC dc, double x, double y, double w, double h, const Col& c) {
+void FillRaw(HDC dc, double x, double y, double w, double h, const Col& c) {
   HBRUSH b = CreateSolidBrush(CR(c));
   RECT r = {(int)std::lround(x), (int)std::lround(y), (int)std::lround(x + w), (int)std::lround(y + h)};
   FillRect(dc, &r, b);
   DeleteObject(b);
 }
+void Fill(HDC dc, double x, double y, double w, double h, const Col& c) { FillRaw(dc, x + g_ox, y + g_oy, w, h, c); }
 void Frame(HDC dc, double x, double y, double w, double h, int t, const Col& c) {
   Fill(dc, x, y, w, t, c);
   Fill(dc, x, y + h - t, w, t, c);
@@ -66,6 +69,8 @@ void Dot(HDC dc, int cx, int cy, int rad, const Col& c) {
   HBRUSH b = CreateSolidBrush(CR(c));
   HPEN p = CreatePen(PS_SOLID, 1, CR(c));
   HGDIOBJ ob = SelectObject(dc, b), op = SelectObject(dc, p);
+  cx += (int)g_ox;
+  cy += (int)g_oy;
   Ellipse(dc, cx - rad, cy - rad, cx + rad + 1, cy + rad + 1);
   SelectObject(dc, ob);
   SelectObject(dc, op);
@@ -76,14 +81,14 @@ void TextAt(HDC dc, HFONT f, int x, int y, int w, const char* s, const Col& c) {
   SelectObject(dc, f);
   SetBkMode(dc, TRANSPARENT);
   SetTextColor(dc, CR(c));
-  RECT r = {x, y, x + w, y + 24};
+  RECT r = {x + (int)g_ox, y + (int)g_oy, x + (int)g_ox + w, y + (int)g_oy + 24};
   DrawText(dc, s, -1, &r, DT_LEFT | DT_TOP | DT_NOPREFIX | DT_SINGLELINE);
 }
 void TextCentered(HDC dc, HFONT f, double x, double y, double w, double h, const char* s, const Col& c) {
   SelectObject(dc, f);
   SetBkMode(dc, TRANSPARENT);
   SetTextColor(dc, CR(c));
-  RECT r = {(int)x, (int)y, (int)(x + w), (int)(y + h)};
+  RECT r = {(int)(x + g_ox), (int)(y + g_oy), (int)(x + g_ox + w), (int)(y + g_oy + h)};
   DrawText(dc, s, -1, &r, DT_CENTER | DT_VCENTER | DT_NOPREFIX | DT_SINGLELINE);
 }
 
@@ -109,6 +114,10 @@ struct Geo {
   double BtnW(int i) const { return i == 6 ? std::floor(btn_w * 0.58) : btn_w; }
   double SliderX() const { return BtnX(6) + BtnW(6) + 3; }
   double SliderW() const { return btn_w - BtnW(6) - 3; }
+  // extra-controls panel (docked only): row 0 = 4 buttons, row 1 = two wide fade sliders
+  double PanelY(int row) const { return 327 + row * (btn_h + btn_gap); }
+  double FadeSliderX(int k) const { return margin + k * 2 * (btn_w + btn_gap); }
+  double FadeSliderW() const { return 2 * btn_w + btn_gap; }
 };
 
 std::vector<MediaTrack*> Tracks() {
@@ -144,17 +153,31 @@ const char* ButtonLabel(int b) {
   return "";
 }
 
-bool g_dragging_slider = false;
+int g_slider = 0;  // 0 none, 1 record bars, 2 fade in, 3 fade out
 bool g_docked = false;       // true when registered with REAPER's docker
 bool g_recreating = false;   // window is being rebuilt (float <-> dock); keep the engine running
 
-void UpdateSlider(int x) {
+int FadeMsFromPct(double pct) { return (int)std::lround(pct * pct * 500.0); }  // fine control at short fades
+double PctFromFadeMs(int ms) { return std::sqrt(std::max(0, ms) / 500.0); }
+
+void UpdateSlider(int which, int x) {
   const Geo g;
-  const double pct = std::max(0.0, std::min(1.0, (x - g.SliderX()) / g.SliderW()));
-  const int bars = std::max(1, std::min(16, (int)std::floor(pct * 15.99) + 1));
-  if (bars != S.record_bar_length) {
-    S.record_bar_length = bars;
-    SaveCellMemory();
+  if (which == 1) {
+    const double pct = std::max(0.0, std::min(1.0, (x - g.SliderX()) / g.SliderW()));
+    const int bars = std::max(1, std::min(16, (int)std::floor(pct * 15.99) + 1));
+    if (bars != S.record_bar_length) {
+      S.record_bar_length = bars;
+      SaveCellMemory();
+    }
+  } else {
+    const int k = which == 2 ? 0 : 1;
+    const double pct = std::max(0.0, std::min(1.0, (x - g.FadeSliderX(k)) / g.FadeSliderW()));
+    const int ms = FadeMsFromPct(pct);
+    int& target = (which == 2) ? S.fade_in_ms : S.fade_out_ms;
+    if (ms != target) {
+      target = ms;
+      SettingsChanged();
+    }
   }
 }
 
@@ -190,8 +213,21 @@ void OnLeftDown(int x, int y) {
     const double bx = g.BtnX(i), by = g.BtnY(i), bw = g.BtnW(i);
     if (x > bx && x < bx + bw && y > by && y < by + g.btn_h) Engine_DoAction(i + 1);
     if (i == 6 && x >= g.SliderX() && x <= g.SliderX() + g.SliderW() && y >= by && y <= by + g.btn_h) {
-      g_dragging_slider = true;
-      UpdateSlider(x);
+      g_slider = 1;
+      UpdateSlider(1, x);
+    }
+  }
+  if (g_docked) {
+    for (int k = 0; k < 4; ++k) {
+      const double bx = g.BtnX(k), by = g.PanelY(0);
+      if (x > bx && x < bx + g.btn_w && y > by && y < by + g.btn_h) Engine_DoAction(23 + k);
+    }
+    for (int k = 0; k < 2; ++k) {
+      const double sx = g.FadeSliderX(k), sy = g.PanelY(1);
+      if (x >= sx && x <= sx + g.FadeSliderW() && y >= sy && y <= sy + g.btn_h) {
+        g_slider = 2 + k;
+        UpdateSlider(g_slider, x);
+      }
     }
   }
 }
@@ -250,12 +286,24 @@ bool OnRightDown(int x, int y) {
       return true;
     }
   }
+  if (g_docked) {
+    static const char* names[4] = {"Undo Rec", "Quantize", "Fade In toggle", "Fade Out toggle"};
+    for (int k = 0; k < 4; ++k) {
+      const double bx = g.BtnX(k), by = g.PanelY(0);
+      if (x > bx && x < bx + g.btn_w && y > by && y < by + g.btn_h) {
+        Engine_EnterLearn(23 + k, names[k]);
+        return true;
+      }
+    }
+  }
   return false;
 }
 
 void OnDropFiles(HDROP hd) {
   POINT pt = {0, 0};
   DragQueryPoint(hd, &pt);
+  pt.x -= (LONG)g_ox;
+  pt.y -= (LONG)g_oy;
   const Geo g;
   const auto tracks = Tracks();
   const UINT n = DragQueryFile(hd, 0xFFFFFFFF, nullptr, 0);
@@ -285,7 +333,12 @@ void Paint(HWND hwnd) {
 
   RECT cr;
   GetClientRect(hwnd, &cr);
-  Fill(dc, 0, 0, std::max<int>(cr.right - cr.left, kWindowW), std::max<int>(std::abs(cr.bottom - cr.top), kWindowH), BG);
+  {
+    const int cw = cr.right - cr.left, ch = std::abs(cr.bottom - cr.top);
+    g_ox = std::max(0, (cw - kWindowW) / 2);                       // centre in the docker
+    g_oy = std::max(0, (ch - (g_docked ? kBlockH : kWindowH)) / 2);
+    FillRaw(dc, 0, 0, std::max(cw, kWindowW), std::max(ch, kWindowH), BG);
+  }
 
   const Geo g;
   const auto tracks = Tracks();
@@ -399,6 +452,38 @@ void Paint(HWND hwnd) {
     }
   }
 
+  if (g_docked) {  // ---- optional controls (shown when docked)
+    const double py0 = g.PanelY(0), py1 = g.PanelY(1);
+    static char ql[32];
+    snprintf(ql, sizeof(ql), "Q: %s", QuantLabel(S.quant_index));
+    static char fi[24], fo[24];
+    snprintf(fi, sizeof(fi), "Fade In: %s", S.fade_on_launch ? "On" : "Off");
+    snprintf(fo, sizeof(fo), "Fade Out: %s", S.fade_on_stop ? "On" : "Off");
+    const char* labels[4] = {"Undo Rec", ql, fi, fo};
+    for (int k = 0; k < 4; ++k) {
+      const int id = 23 + k;
+      const double bx = g.BtnX(k);
+      const bool flashing = (S.flash_id == id && now - S.flash_time < 0.1);
+      const bool on = (id == 25 && S.fade_on_launch) || (id == 26 && S.fade_on_stop);
+      Col c = GRID;
+      if (flashing) c = Over(ACCENT, 0.8, BG);
+      else if (on) c = Over(ACCENT, 0.55, BG);
+      Fill(dc, bx, py0, g.btn_w, g.btn_h, c);
+      if (S.learn_mode && S.learn_target == id) Frame(dc, bx, py0, g.btn_w + 1, g.btn_h + 1, 1, Col{1, 1, 0});
+      TextCentered(dc, g_f11b, bx, py0, g.btn_w, g.btn_h, labels[k], Over(TXT, 0.8, c));
+    }
+    for (int k = 0; k < 2; ++k) {
+      const int ms = k == 0 ? S.fade_in_ms : S.fade_out_ms;
+      const double sx = g.FadeSliderX(k), sw = g.FadeSliderW();
+      Fill(dc, sx, py1, sw, g.btn_h, EMPTY);
+      Fill(dc, sx, py1, std::floor(PctFromFadeMs(ms) * sw), g.btn_h, Over(ACCENT, 0.6, EMPTY));
+      Frame(dc, sx, py1, sw, g.btn_h, 1, GRID);
+      char t[32];
+      snprintf(t, sizeof(t), "%s %d ms", k == 0 ? "In" : "Out", ms);
+      TextCentered(dc, g_f10b, sx, py1, sw, g.btn_h, t, Over(Col{1, 1, 1}, 0.9, EMPTY));
+    }
+  }
+
   EndPaint(hwnd, &ps);
 }
 
@@ -454,37 +539,40 @@ INT_PTR CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       SetFocus(hwnd);
       SetCapture(hwnd);
       g_left_down = true;
-      g_mx = (short)LOWORD(lp);
-      g_my = (short)HIWORD(lp);
+      g_mx = (short)LOWORD(lp) - (int)g_ox;
+      g_my = (short)HIWORD(lp) - (int)g_oy;
       OnLeftDown(g_mx, g_my);
       UI_Redraw();
       return 0;
     case WM_LBUTTONUP:
-      g_mx = (short)LOWORD(lp);
-      g_my = (short)HIWORD(lp);
+      g_mx = (short)LOWORD(lp) - (int)g_ox;
+      g_my = (short)HIWORD(lp) - (int)g_oy;
       if (g_left_down) {
         g_left_down = false;
         ReleaseCapture();
       }
-      g_dragging_slider = false;
+      g_slider = 0;
       OnLeftUp(g_mx, g_my);
       UI_Redraw();
       return 0;
     case WM_RBUTTONDOWN:
       SetFocus(hwnd);
-      g_mx = (short)LOWORD(lp);
-      g_my = (short)HIWORD(lp);
-      if (!OnRightDown(g_mx, g_my)) ShowContextMenu(hwnd, g_mx, g_my);
+      g_mx = (short)LOWORD(lp) - (int)g_ox;
+      g_my = (short)HIWORD(lp) - (int)g_oy;
+      if (!OnRightDown(g_mx, g_my)) ShowContextMenu(hwnd, (short)LOWORD(lp), (short)HIWORD(lp));
       UI_Redraw();
       return 0;
     case WM_USER + 1001:
       UI_Recreate(wp != 0);
       return 0;
     case WM_MOUSEMOVE:
-      g_mx = (short)LOWORD(lp);
-      g_my = (short)HIWORD(lp);
-      if (g_dragging_slider && g_left_down) UpdateSlider(g_mx);
-      if (!S.cell_drag_source_guid.empty() || g_dragging_slider) UI_Redraw();
+      g_mx = (short)LOWORD(lp) - (int)g_ox;
+      g_my = (short)HIWORD(lp) - (int)g_oy;
+      if (g_slider && g_left_down) UpdateSlider(g_slider, g_mx);
+      if (!S.cell_drag_source_guid.empty() || g_slider) UI_Redraw();
+      return 0;
+    case WM_SIZE:
+      UI_Redraw();
       return 0;
     case WM_MOUSEWHEEL: {
       const short delta = (short)HIWORD(wp);

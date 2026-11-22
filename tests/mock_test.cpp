@@ -12,7 +12,7 @@
 
 struct MTrack; 
 struct Src { std::string path; };
-struct MItem { double pos=0,len=0,startoffs=0; bool sel=false,loop=false; Src src; MTrack* tr=nullptr; };
+struct MItem { double pos=0,len=0,startoffs=0,fin=0,fout=0; bool sel=false,loop=false; Src src; MTrack* tr=nullptr; };
 struct MTrack { GUID g; std::string name; std::vector<MItem*> items; bool arm=false; };
 
 static std::vector<MTrack*> g_tracks;
@@ -44,6 +44,11 @@ int main() {
   GetSetMediaItemTakeInfo = [](MediaItem_Take* k, const char* p, void* v)->void*{ if(!strcmp(p,"P_SOURCE")) ((MItem*)k)->src = *(Src*)v; return nullptr; };
   GetSetMediaItemTakeInfo_String = [](MediaItem_Take*, const char*, char*, bool){ return true; };
   UpdateItemInProject = [](MediaItem*){};
+  TimeMap2_timeToQN = [](ReaProject*, double t){ return t*2.0; };
+  TimeMap2_QNToTime = [](ReaProject*, double q){ return q/2.0; };
+  GetMediaSourceLength = [](PCM_source*, bool* qn){ if(qn)*qn=false; return 10.0; };
+  GetMediaItem_Track = [](MediaItem* i)->MediaTrack*{ return (MediaTrack*)I(i)->tr; };
+  GetSelectedMediaItem = [](ReaProject*, int)->MediaItem*{ for(auto* t:g_tracks) for(auto* i:t->items) if(i->sel) return (MediaItem*)i; return nullptr; };
   ColorFromNative = [](int, int* r, int* g, int* b){ *r=*g=*b=0; };
   CountTrackMediaItems = [](MediaTrack* t){ return (int)T(t)->items.size(); };
   CountTracks = [](ReaProject*){ return (int)g_tracks.size(); };
@@ -53,7 +58,7 @@ int main() {
   EnumProjects = [](int, char*, int)->ReaProject*{ return (ReaProject*)0x1; };
   GetActiveTake = [](MediaItem* i)->MediaItem_Take*{ return (MediaItem_Take*)i; };
   GetCursorPosition = [](){ return g_cursor; };
-  GetMediaItemInfo_Value = [](MediaItem* i, const char* k){ MItem* m=I(i); if(!strcmp(k,"D_POSITION"))return m->pos; if(!strcmp(k,"D_LENGTH"))return m->len; return 0.0; };
+  GetMediaItemInfo_Value = [](MediaItem* i, const char* k){ MItem* m=I(i); if(!strcmp(k,"D_POSITION"))return m->pos; if(!strcmp(k,"D_LENGTH"))return m->len; if(!strcmp(k,"D_FADEINLEN"))return m->fin; if(!strcmp(k,"D_FADEOUTLEN"))return m->fout; return 0.0; };
   GetMediaItemTakeInfo_Value = [](MediaItem_Take* t, const char* k){ MItem* m=(MItem*)t; if(!strcmp(k,"D_STARTOFFS"))return m->startoffs; if(!strcmp(k,"D_PLAYRATE"))return 1.0; return 0.0; };
   GetMediaItemTake_Source = [](MediaItem_Take* t)->PCM_source*{ return (PCM_source*)&((MItem*)t)->src; };
   GetMediaSourceFileName = [](PCM_source* s, char* b, int n){ snprintf(b,n,"%s",((Src*)s)->path.c_str()); };
@@ -80,7 +85,7 @@ int main() {
     else if (c==41385){ for(auto* t:g_tracks) for(auto* i:t->items) if(i->sel) i->src.path="glued.wav"; }
   };
   SetEditCurPos = [](double t, bool, bool){ g_cursor=t; };
-  SetMediaItemInfo_Value = [](MediaItem* i, const char* k, double v){ MItem* m=I(i); if(!strcmp(k,"D_POSITION"))m->pos=v; else if(!strcmp(k,"D_LENGTH"))m->len=v; else if(!strcmp(k,"B_LOOPSRC"))m->loop=v!=0; return true; };
+  SetMediaItemInfo_Value = [](MediaItem* i, const char* k, double v){ MItem* m=I(i); if(!strcmp(k,"D_POSITION"))m->pos=v; else if(!strcmp(k,"D_LENGTH"))m->len=v; else if(!strcmp(k,"B_LOOPSRC"))m->loop=v!=0; else if(!strcmp(k,"D_FADEINLEN"))m->fin=v; else if(!strcmp(k,"D_FADEOUTLEN"))m->fout=v; return true; };
   SetMediaItemTakeInfo_Value = [](MediaItem_Take* t, const char* k, double v){ if(!strcmp(k,"D_STARTOFFS")) ((MItem*)t)->startoffs=v; return true; };
   SetMediaTrackInfo_Value = [](MediaTrack* t, const char* k, double v){ if(!strcmp(k,"I_RECARM")) T(t)->arm=v!=0; return true; };
   SetOnlyTrackSelected = [](MediaTrack* t){ g_seltrack=T(t); };
@@ -172,6 +177,10 @@ int main() {
     CHECK(S.staged.count(g0)&&NEAR(*S.staged[g0].item_len,4.0)&&NEAR(*S.staged[g0].loop_len,4.0)&&NEAR(*S.staged[g0].src_offset,0.1),"cell remembers loop length + offset");
     CHECK(!S.is_recording_active,"session closed"); }
 
+  printf("T5b: Undo last recording removes every repetition and the cell\n");
+  Engine_DoAction(23);
+  CHECK(g_tracks[0]->items.empty() && !S.staged.count(g0),"items=%zu cell cleared",g_tracks[0]->items.size());
+
   printf("T6: Rec while playing (audible 3.5), manual stop quantises to next bar\n");
   for(auto* i:g_tracks[0]->items) delete i; g_tracks[0]->items.clear(); S.staged.clear();
   g_state=1; g_play_pos=3.5; S.prev_play_state=1; g_seltrack=g_tracks[0]; S.record_bar_length=4;
@@ -197,6 +206,49 @@ int main() {
     LaunchClip((MediaTrack*)g_tracks[0], g0);
     MItem* q=g_tracks[0]->items.front();
     CHECK(g_tracks[0]->items.size()==10 && NEAR(q->pos,2.0)&&NEAR(q->len,2.0)&&NEAR(q->startoffs,0.09),"relaunch: %zu items, pos=%f len=%f offs=%f",g_tracks[0]->items.size(),q->pos,q->len,q->startoffs); }
+
+  printf("T8: relaunch a PLAYING clip mid-playback: old pass cut at next bar (with fade-out), new pass starts there (fade-in)\n");
+  for(auto* i:g_tracks[0]->items) delete i; g_tracks[0]->items.clear();
+  S.staged[g0]=st; g_state=1; g_play_pos=1.0; S.prev_play_state=1; S.fade_on_launch=true; S.fade_on_stop=true; S.fade_in_ms=10; S.fade_out_ms=10;
+  LaunchClip((MediaTrack*)g_tracks[0], g0);           // first pass at 2.0
+  g_play_pos=2.5; LaunchClip((MediaTrack*)g_tracks[0], g0);   // click again while playing
+  CHECK(g_tracks[0]->items.size()==2,"2 items (%zu)",g_tracks[0]->items.size());
+  { MItem* a=g_tracks[0]->items[0]; MItem* b=g_tracks[0]->items[1];
+    CHECK(NEAR(a->pos,2.0)&&NEAR(a->len,2.0),"old pass cut at 4.0: len=%f",a->len);
+    CHECK(NEAR(a->fout,0.010),"old pass fades out: %f",a->fout);
+    CHECK(NEAR(b->pos,4.0)&&NEAR(b->fin,0.010),"new pass at 4.0 with fade-in: pos=%f fin=%f",b->pos,b->fin);
+    CHECK(S.staged[g0].last_end && !S.staged[g0].stopped,"cell playing"); }
+
+  printf("T9: fades disabled -> no fades written\n");
+  for(auto* i:g_tracks[0]->items) delete i; g_tracks[0]->items.clear();
+  S.staged[g0]=st; S.fade_on_launch=false; S.fade_on_stop=false; g_play_pos=1.0;
+  LaunchClip((MediaTrack*)g_tracks[0], g0); g_play_pos=2.5; StopCell((MediaTrack*)g_tracks[0], g0);
+  CHECK(NEAR(g_tracks[0]->items[0]->fin,0.0)&&NEAR(g_tracks[0]->items[0]->fout,0.0),"fin=%f fout=%f",g_tracks[0]->items[0]->fin,g_tracks[0]->items[0]->fout);
+  S.fade_on_launch=true; S.fade_on_stop=true;
+
+  printf("T10: musical grid: 1/4 note launch + stop, 2-bar launch\n");
+  for(auto* i:g_tracks[0]->items) delete i; g_tracks[0]->items.clear();
+  S.quant_index=2; /* 1/4 */ S.staged[g0]=st; g_play_pos=2.5; g_state=1; S.prev_play_state=1;
+  LaunchClip((MediaTrack*)g_tracks[0], g0);
+  CHECK(NEAR(g_tracks[0]->items.back()->pos,3.0),"1/4: launch lands on beat at 3.0 (pos=%f)",g_tracks[0]->items.back()->pos);
+  g_play_pos=3.2; StopCell((MediaTrack*)g_tracks[0], g0);   // stop at next beat: 3.5
+  CHECK(NEAR(g_tracks[0]->items.back()->pos+g_tracks[0]->items.back()->len,3.5),"1/4: stop ends on next beat 3.5 (end=%f)",g_tracks[0]->items.back()->pos+g_tracks[0]->items.back()->len);
+  for(auto* i:g_tracks[0]->items) delete i; g_tracks[0]->items.clear();
+  S.quant_index=5; /* 2 bars */ S.staged[g0]=st; g_play_pos=4.5;
+  LaunchClip((MediaTrack*)g_tracks[0], g0);
+  CHECK(NEAR(g_tracks[0]->items.back()->pos,8.0),"2 bars: launch at 8.0 (pos=%f)",g_tracks[0]->items.back()->pos);
+  S.quant_index=4;
+
+  printf("T11: Grab = the selected clip, exactly as trimmed (other track, offset+length kept)\n");
+  { MItem* c=new MItem; c->pos=0;c->len=2.0;c->startoffs=0.5;c->src.path="clip2.wav";c->sel=true;c->tr=g_tracks[1]; g_tracks[1]->items.push_back(c);
+    g_seltrack=g_tracks[0];
+    Engine_DoAction(2);
+    const std::string g1=TrackGuid((MediaTrack*)g_tracks[1]);
+    CHECK(S.staged.count(g1)&&S.staged[g1].path=="clip2.wav"&&S.staged[g1].loop_len&&NEAR(*S.staged[g1].loop_len,2.0)&&NEAR(*S.staged[g1].src_offset,0.5),"trimmed clip kept exactly");
+    c->startoffs=0;c->len=10.0; S.staged.erase(g1); Engine_DoAction(2);
+    CHECK(S.staged.count(g1)&&!S.staged[g1].loop_len,"untrimmed clip stored as plain file");
+    c->sel=false; S.staged.erase(g1); Engine_DoAction(2);
+    CHECK(!S.staged.count(g1),"nothing selected -> nothing grabbed"); }
 
   printf("T7: press Rec twice while cueing -> cancelled\n");
   for(auto* i:g_tracks[0]->items) delete i; g_tracks[0]->items.clear(); S.staged.clear();

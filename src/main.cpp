@@ -60,6 +60,10 @@ ActionDef g_actions[] = {
   {"CONSOLELOOPER_STOP_4", "Console Looper: Stop cell 4", 20, 0, {}},
   {"CONSOLELOOPER_SCROLL_UP",   "Console Looper: Scroll cells up", 21, 0, {}},
   {"CONSOLELOOPER_SCROLL_DOWN", "Console Looper: Scroll cells down", 22, 0, {}},
+  {"CONSOLELOOPER_UNDO_REC",    "Console Looper: Undo last recording", 23, 0, {}},
+  {"CONSOLELOOPER_QUANTIZE",    "Console Looper: Cycle launch/stop quantize", 24, 0, {}},
+  {"CONSOLELOOPER_FADE_LAUNCH", "Console Looper: Toggle fade-in on launch", 25, 0, {}},
+  {"CONSOLELOOPER_FADE_STOP",   "Console Looper: Toggle fade-out on stop", 26, 0, {}},
 };
 // clang-format on
 

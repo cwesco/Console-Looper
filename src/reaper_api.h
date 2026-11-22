@@ -31,12 +31,15 @@
 #define REAPERAPI_WANT_GetMediaItemInfo_Value
 #define REAPERAPI_WANT_GetMediaItemTakeInfo_Value
 #define REAPERAPI_WANT_GetMediaItemTake_Source
+#define REAPERAPI_WANT_GetMediaItem_Track
 #define REAPERAPI_WANT_GetMediaSourceFileName
+#define REAPERAPI_WANT_GetMediaSourceLength
 #define REAPERAPI_WANT_GetMediaTrackInfo_Value
 #define REAPERAPI_WANT_GetPlayPosition
 #define REAPERAPI_WANT_GetPlayPosition2
 #define REAPERAPI_WANT_GetPlayState
 #define REAPERAPI_WANT_GetProjExtState
+#define REAPERAPI_WANT_GetSelectedMediaItem
 #define REAPERAPI_WANT_GetSelectedTrack
 #define REAPERAPI_WANT_GetSetMediaItemTakeInfo
 #define REAPERAPI_WANT_GetSetMediaItemTakeInfo_String
@@ -62,7 +65,9 @@
 #define REAPERAPI_WANT_SetOnlyTrackSelected
 #define REAPERAPI_WANT_SetProjExtState
 #define REAPERAPI_WANT_ShowConsoleMsg
+#define REAPERAPI_WANT_TimeMap2_QNToTime
 #define REAPERAPI_WANT_TimeMap2_timeToBeats
+#define REAPERAPI_WANT_TimeMap2_timeToQN
 #define REAPERAPI_WANT_TimeMap_GetMeasureInfo
 #define REAPERAPI_WANT_TrackList_AdjustWindows
 #define REAPERAPI_WANT_Undo_BeginBlock

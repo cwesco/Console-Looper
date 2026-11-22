@@ -65,6 +65,44 @@ static double NextBarStart(double pos) {
 // End of the bar that contains pos (Lua: TimeMap_GetMeasureInfo(0, measures + 1)).
 static double BarEndAfter(double pos) { return MeasureStart(MeasureAt(pos) + 1); }
 
+// ---- musical grid for launch / stop (record keeps its bar grid) -------------------
+struct QuantDef { const char* label; double qn; int bars; };
+static const QuantDef kQuant[] = {
+    {"None", 0.0, 0}, {"1/8", 0.5, 0}, {"1/4", 1.0, 0}, {"1/2", 2.0, 0},
+    {"1 Bar", 0.0, 1}, {"2 Bars", 0.0, 2}, {"4 Bars", 0.0, 4}};
+static const int kQuantCount = (int)(sizeof(kQuant) / sizeof(kQuant[0]));
+
+int QuantCount() { return kQuantCount; }
+const char* QuantLabel(int i) { return kQuant[std::max(0, std::min(i, kQuantCount - 1))].label; }
+
+// First grid point at or after pos for the selected launch quantisation.
+static double NextGridTime(double pos) {
+  const QuantDef& q = kQuant[std::max(0, std::min(S.quant_index, kQuantCount - 1))];
+  if (q.bars == 0 && q.qn == 0.0) return pos;  // None: as soon as possible
+  if (q.bars > 0) {
+    int m = MeasureAt(pos);
+    if (pos > MeasureStart(m) + 0.001) ++m;
+    if (q.bars > 1) {
+      const int r = ((m % q.bars) + q.bars) % q.bars;
+      if (r) m += q.bars - r;
+    }
+    return MeasureStart(m);
+  }
+  const double qn = TimeMap2_timeToQN(nullptr, pos);
+  return TimeMap2_QNToTime(nullptr, std::ceil(qn / q.qn - 1e-4) * q.qn);
+}
+
+// Fades (seconds); always written explicitly so "off" really means no fade.
+static void ApplyFadeIn(MediaItem* item) {
+  const double len = GetMediaItemInfo_Value(item, "D_LENGTH");
+  const double f = S.fade_on_launch ? std::min(S.fade_in_ms / 1000.0, len) : 0.0;
+  SetMediaItemInfo_Value(item, "D_FADEINLEN", f);
+}
+static void ApplyFadeOut(MediaItem* item, double new_len) {
+  const double f = S.fade_on_stop ? std::min(S.fade_out_ms / 1000.0, new_len) : 0.0;
+  SetMediaItemInfo_Value(item, "D_FADEOUTLEN", f);
+}
+
 // Position used for quantising a *new* launch/record.
 // Lua used GetPlayPosition() (what you hear). Items must be in place before the
 // render head (GetPlayPosition2) reaches them, so while playing we schedule
@@ -76,6 +114,8 @@ static double SchedulePos() {
 }
 
 static double GetNextQuantizedTime() { return NextBarStart(SchedulePos()); }
+
+void SettingsChanged() { SaveCellMemory(); }
 
 double ClampScroll(double v) {
   const int count = CountTracks(nullptr);
@@ -157,6 +197,17 @@ void SaveCellMemory() {
   char rbl[16];
   snprintf(rbl, sizeof(rbl), "%d", S.record_bar_length);
   SetProjExtState(nullptr, kExt, "RecordBarLength", rbl);
+  {
+    char v[16];
+    snprintf(v, sizeof(v), "%d", S.quant_index);
+    SetProjExtState(nullptr, kExt, "Quantize", v);
+    snprintf(v, sizeof(v), "%d", S.fade_in_ms);
+    SetProjExtState(nullptr, kExt, "FadeInMs", v);
+    snprintf(v, sizeof(v), "%d", S.fade_out_ms);
+    SetProjExtState(nullptr, kExt, "FadeOutMs", v);
+    SetProjExtState(nullptr, kExt, "FadeOnLaunch", S.fade_on_launch ? "1" : "0");
+    SetProjExtState(nullptr, kExt, "FadeOnStop", S.fade_on_stop ? "1" : "0");
+  }
 
   for (auto& kv : S.midi_map) {
     char key[64], val[32];
@@ -176,6 +227,25 @@ static void LoadCellMemory() {
   GetProjExtState(nullptr, kExt, "RecordBarLength", rbl, sizeof(rbl));
   S.record_bar_length = rbl[0] ? std::max(1, std::min(16, atoi(rbl))) : 2;
   if (rbl[0] && atoi(rbl) == 0) S.record_bar_length = 2;
+
+  {
+    char v[16];
+    v[0] = 0;
+    GetProjExtState(nullptr, kExt, "Quantize", v, sizeof(v));
+    S.quant_index = v[0] ? std::max(0, std::min(atoi(v), QuantCount() - 1)) : 4;
+    v[0] = 0;
+    GetProjExtState(nullptr, kExt, "FadeInMs", v, sizeof(v));
+    S.fade_in_ms = v[0] ? std::max(0, std::min(atoi(v), 500)) : 10;
+    v[0] = 0;
+    GetProjExtState(nullptr, kExt, "FadeOutMs", v, sizeof(v));
+    S.fade_out_ms = v[0] ? std::max(0, std::min(atoi(v), 500)) : 10;
+    v[0] = 0;
+    GetProjExtState(nullptr, kExt, "FadeOnLaunch", v, sizeof(v));
+    S.fade_on_launch = v[0] ? (v[0] == '1') : true;
+    v[0] = 0;
+    GetProjExtState(nullptr, kExt, "FadeOnStop", v, sizeof(v));
+    S.fade_on_stop = v[0] ? (v[0] == '1') : true;
+  }
 
   if (count > 0) {
     S.staged.clear();
@@ -286,6 +356,8 @@ static MediaItem* AddLoopItem(MediaTrack* tr, const Staged& st, double pos) {
   SetMediaItemInfo_Value(item, "D_POSITION", pos);
   SetMediaItemInfo_Value(item, "D_LENGTH", *st.loop_len);
   SetMediaItemInfo_Value(item, "B_LOOPSRC", 0);
+  SetMediaItemInfo_Value(item, "D_FADEINLEN", 0.0);   // fades only where we ask for them
+  SetMediaItemInfo_Value(item, "D_FADEOUTLEN", 0.0);
   SetMediaItemTakeInfo_Value(take, "D_STARTOFFS", st.src_offset.value_or(0.0));
   char nm[1024];
   snprintf(nm, sizeof(nm), "%s", st.name.c_str());
@@ -314,6 +386,14 @@ static bool PlaceLoop(MediaTrack* tr, const std::string& guid, Staged& st, doubl
     MediaItem* last = nullptr;
     const int made = AppendRepeats(tr, st, target, kLoopRepeatCount, &last);
     if (made == 0) return false;
+    // fade-in on the first repetition only
+    for (int i = CountTrackMediaItems(tr) - 1; i >= 0; --i) {
+      MediaItem* it = GetTrackMediaItem(tr, i);
+      if (std::fabs(GetMediaItemInfo_Value(it, "D_POSITION") - target) < 1e-6) {
+        ApplyFadeIn(it);
+        break;
+      }
+    }
     st.item_len = *st.loop_len;
     st.last_end = target + *st.loop_len;
     st.stopped = false;
@@ -325,6 +405,8 @@ static bool PlaceLoop(MediaTrack* tr, const std::string& guid, Staged& st, doubl
   MediaItem* item = InsertClipAt(tr, st.path, target);
   if (!item) return false;
   ArmLoopItem(st, guid, item, target);
+  SetMediaItemInfo_Value(item, "D_FADEOUTLEN", 0.0);
+  ApplyFadeIn(item);
   return true;
 }
 
@@ -404,12 +486,41 @@ static void SyncStagedToTimeline(MediaTrack* tr, Staged& st) {
 // ---------------------------------------------------------------------------
 // Launch / stop / grab / load
 // ---------------------------------------------------------------------------
+// Ableton-style relaunch: a clip that is already playing restarts from its beginning on the
+// next grid point. The old pass is cut (with a fade-out) exactly where the new one starts.
+static void RelaunchPlaying(MediaTrack* tr, const std::string& guid, Staged& st) {
+  Undo_BeginBlock();
+  const double target = NextGridTime(SchedulePos());
+  for (int i = CountTrackMediaItems(tr) - 1; i >= 0; --i) {
+    MediaItem* item = GetTrackMediaItem(tr, i);
+    const double i_start = GetMediaItemInfo_Value(item, "D_POSITION");
+    const double i_end = i_start + GetMediaItemInfo_Value(item, "D_LENGTH");
+    if (i_start >= target - 0.001) {
+      DeleteTrackMediaItem(tr, item);  // anything already queued from this point on
+    } else if (i_end > target) {
+      const double new_len = target - i_start;
+      SetMediaItemInfo_Value(item, "D_LENGTH", new_len);
+      ApplyFadeOut(item, new_len);
+    }
+  }
+  st.last_end.reset();
+  st.item_len.reset();
+  st.native_end.reset();
+  st.stopped = true;
+  PlaceLoop(tr, guid, st, target);
+  UpdateArrange();
+  Undo_EndBlock("Console Relaunch", -1);
+}
+
 void LaunchClip(MediaTrack* tr, const std::string& guid) {
   auto it = S.staged.find(guid);
   if (it == S.staged.end() || it->second.path.empty()) return;
   Staged& st = it->second;
 
-  if (st.last_end && st.is_looping && !st.stopped) return;
+  if (st.last_end && st.is_looping && !st.stopped) {
+    if (IsPlaying()) RelaunchPlaying(tr, guid, st);
+    return;
+  }
 
   const bool was_playing = IsPlaying();
   const double current_pos = SchedulePos();
@@ -429,7 +540,7 @@ void LaunchClip(MediaTrack* tr, const std::string& guid) {
       queued_after_items = true;
     }
   }
-  if (!queued_after_items) target_time = NextBarStart(current_pos);
+  if (!queued_after_items) target_time = NextGridTime(current_pos);
 
   if (st.last_end) {
     const double scheduled_start = *st.last_end - st.item_len.value_or(0.0);
@@ -438,8 +549,8 @@ void LaunchClip(MediaTrack* tr, const std::string& guid) {
 
   Undo_BeginBlock();
 
-  // TIMING: insert first, start the transport afterwards. The Lua script
-  // started playback and then inserted, which races the play head.
+  // TIMING: insert first, start the transport afterwards (the Lua script started playback
+  // and then inserted, which races the play head).
   PlaceLoop(tr, guid, st, target_time);
 
   if (!was_playing) {
@@ -460,9 +571,7 @@ static void Launch4Visible() {
   Undo_BeginBlock();
 
   const double current_pos = SchedulePos();
-  int measures = MeasureAt(current_pos);
-  if (current_pos > MeasureStart(measures) + 0.001) ++measures;
-  const double next_bar_start = MeasureStart(measures);
+  const double next_bar_start = NextGridTime(current_pos);
 
   const int base = (int)std::floor(S.scroll_y);
   double sync_position = next_bar_start;
@@ -507,8 +616,11 @@ static void TrimCoveringItems(MediaTrack* tr, double play_pos, double bar_end) {
     MediaItem* item = GetTrackMediaItem(tr, i);
     const double i_start = GetMediaItemInfo_Value(item, "D_POSITION");
     const double i_end = i_start + GetMediaItemInfo_Value(item, "D_LENGTH");
-    if (i_start <= play_pos && i_end > play_pos)
-      SetMediaItemInfo_Value(item, "D_LENGTH", std::max(bar_end - i_start, play_pos - i_start));
+    if (i_start <= play_pos && i_end > play_pos) {
+      const double new_len = std::max(bar_end - i_start, play_pos - i_start);
+      SetMediaItemInfo_Value(item, "D_LENGTH", new_len);
+      ApplyFadeOut(item, new_len);
+    }
   }
 }
 
@@ -521,6 +633,8 @@ void StopCell(MediaTrack* tr, const std::string& guid) {
     // v4.5: same reference point LaunchClip uses (play position while playing,
     // edit cursor while stopped).
     const double ref_pos = IsPlaying() ? GetPlayPosition() : GetCursorPosition();
+    // musical stop: the cell ends on the next grid point (not just the end of the bar)
+    const double stop_time = NextGridTime(IsPlaying() ? SchedulePos() : GetCursorPosition());
     for (int i = CountTrackMediaItems(tr) - 1; i >= 0; --i) {
       MediaItem* item = GetTrackMediaItem(tr, i);
       const double i_start = GetMediaItemInfo_Value(item, "D_POSITION");
@@ -531,8 +645,9 @@ void StopCell(MediaTrack* tr, const std::string& guid) {
         DeleteTrackMediaItem(tr, item);
       } else if (ref_pos >= i_start && ref_pos <= i_end) {
         // Playing: keep what was heard, trim the unplayed remainder to the bar end.
-        SetMediaItemInfo_Value(item, "D_LENGTH",
-                               std::max(BarEndAfter(ref_pos) - i_start, ref_pos - i_start));
+        const double new_len = std::max(stop_time - i_start, ref_pos - i_start);
+        SetMediaItemInfo_Value(item, "D_LENGTH", new_len);
+        ApplyFadeOut(item, new_len);
       }
       // else: fully in the past - already played, leave it.
     }
@@ -544,30 +659,49 @@ void StopCell(MediaTrack* tr, const std::string& guid) {
   st.stopped = true;
 }
 
-static void GrabClip(MediaTrack* tr, const std::string& guid) {
-  if (CountTrackMediaItems(tr) == 0) return;
-  MediaItem* item = GetTrackMediaItem(tr, 0);
+// Grab = the *selected* clip (item), exactly as it appears, into its own track's cell.
+static void GrabClip() {
+  MediaItem* item = GetSelectedMediaItem(nullptr, 0);
+  if (!item) {
+    ShowConsoleMsg("Console Looper: Grab - select a clip first.\n");
+    return;
+  }
+  MediaTrack* tr = GetMediaItem_Track(item);
   MediaItem_Take* take = GetActiveTake(item);
-  if (!take) return;
+  if (!tr || !take) return;
 
+  PCM_source* src = GetMediaItemTake_Source(take);
   char path[4096] = {0};
-  GetMediaSourceFileName(GetMediaItemTake_Source(take), path, sizeof(path));
+  GetMediaSourceFileName(src, path, sizeof(path));
   if (!path[0]) {
     ShowConsoleMsg(
         "Console Looper: can't grab this MIDI item - it isn't backed by a file on disk "
         "(imported .mid files and audio work; in-project MIDI recordings don't).\n");
     return;
   }
-  std::string name = GetTakeName(take) ? GetTakeName(take) : "";
+  const char* tn = GetTakeName(take);
+  std::string name = (tn && *tn) ? tn : "";
   if (name.empty()) {
     const char* slash = strrchr(path, '/');
     name = slash ? slash + 1 : path;
   }
+
   Staged st;
   st.path = path;
   st.name = name;
   st.is_looping = true;
-  S.staged[guid] = st;
+
+  // If the clip is a trimmed part of its file, keep exactly that part (offset + length);
+  // an untrimmed clip is stored as the plain file, as before.
+  const double offs = GetMediaItemTakeInfo_Value(take, "D_STARTOFFS");
+  const double len = GetMediaItemInfo_Value(item, "D_LENGTH");
+  bool is_qn = false;
+  const double src_len = GetMediaSourceLength(src, &is_qn);
+  if (!is_qn && src_len > 0 && (offs > 0.001 || len < src_len - 0.001)) {
+    st.loop_len = len;
+    st.src_offset = offs;
+  }
+  S.staged[TrackGuid(tr)] = st;
   SaveCellMemory();
 }
 
@@ -653,8 +787,9 @@ static void HandleTransportStop() {
             } else if (i_start > play_pos) {
               DeleteTrackMediaItem(tr, item);  // scheduled ahead, never reached (v4.5)
             } else if (i_start <= play_pos && i_end > play_pos) {
-              SetMediaItemInfo_Value(item, "D_LENGTH",
-                                     std::max(bar_end_time - i_start, play_pos - i_start));
+              const double new_len = std::max(bar_end_time - i_start, play_pos - i_start);
+              SetMediaItemInfo_Value(item, "D_LENGTH", new_len);
+              ApplyFadeOut(item, new_len);
             }
           }
         }
@@ -697,7 +832,7 @@ static void HandleTransportStop() {
 // command itself can only be issued from the main thread.
 static void QueueTransportStop() {
   const double play_pos = GetPlayPosition();
-  const double bar_end = BarEndAfter(play_pos);
+  const double bar_end = NextGridTime(SchedulePos());  // musical stop: next grid point
   S.pending_transport_stop = bar_end;
   for (auto& kv : S.staged) {
     Staged& st = kv.second;
@@ -728,6 +863,46 @@ static void RestoreRecordToggles() {
   if (S.saved_auto_punch_state == 1 && GetToggleCommandState(kAutoPunchCmd) == 0)
     Main_OnCommand(kAutoPunchCmd, 0);
   S.saved_auto_punch_state.reset();
+}
+
+static void UndoLastRecording() {
+  if (S.is_recording_active) {  // still recording: cancel it
+    CancelActiveRecording();
+    return;
+  }
+  if (!S.last_recording) {
+    ShowConsoleMsg("Console Looper: no recording to undo.\n");
+    return;
+  }
+  const LastRecording lr = *S.last_recording;
+  MediaTrack* tr = FindTrackByGuid(lr.guid);
+  if (tr) {
+    Undo_BeginBlock();
+    for (int i = CountTrackMediaItems(tr) - 1; i >= 0; --i) {
+      MediaItem* item = GetTrackMediaItem(tr, i);
+      MediaItem_Take* take = GetActiveTake(item);
+      if (!take) continue;
+      char p[4096] = {0};
+      GetMediaSourceFileName(GetMediaItemTake_Source(take), p, sizeof(p));
+      if (lr.path == p && GetMediaItemInfo_Value(item, "D_POSITION") >= lr.start - 0.001)
+        DeleteTrackMediaItem(tr, item);
+    }
+    UpdateArrange();
+    Undo_EndBlock("Console Undo Recording", -1);
+  }
+  if (lr.prev) {
+    Staged old = *lr.prev;
+    old.last_end.reset();
+    old.item_len.reset();
+    old.native_end.reset();
+    old.current_item = nullptr;
+    old.stopped = true;
+    S.staged[lr.guid] = old;
+  } else {
+    S.staged.erase(lr.guid);
+  }
+  S.last_recording.reset();
+  SaveCellMemory();
 }
 
 static void CancelActiveRecording() {
@@ -895,6 +1070,19 @@ static void CheckRecordingComplete() {
           SetMediaItemInfo_Value(target, "D_LENGTH", item_len * kLoopRepeatCount);
           st.native_end = item_pos + item_len * kLoopRepeatCount;
         }
+        {
+          LastRecording lr;
+          lr.guid = done.track_guid;
+          lr.path = st.path;
+          lr.start = item_pos;
+          auto prev = S.staged.find(done.track_guid);
+          if (prev != S.staged.end()) {
+            Staged p = prev->second;
+            p.current_item = nullptr;
+            lr.prev = p;
+          }
+          S.last_recording = lr;
+        }
         S.staged[done.track_guid] = st;
         SaveCellMemory();
       }
@@ -974,6 +1162,14 @@ void Engine_DoAction(int id) {
     }
     return;
   }
+  if (id >= 23 && id <= 26) {
+    if (id == 23) UndoLastRecording();
+    else if (id == 24) S.quant_index = (S.quant_index + 1) % QuantCount();
+    else if (id == 25) S.fade_on_launch = !S.fade_on_launch;
+    else S.fade_on_stop = !S.fade_on_stop;
+    if (id != 23) SettingsChanged();
+    return;
+  }
   if (id == 21 || id == 22) {
     S.scroll_y = ClampScroll(S.scroll_y + (id == 21 ? -1 : 1));
     return;
@@ -991,7 +1187,7 @@ void Engine_DoAction(int id) {
       RefreshTrackViews();
       break;
     }
-    case 2: if (sel) GrabClip(sel, TrackGuid(sel)); break;
+    case 2: GrabClip(); break;
     case 3: Launch4Visible(); break;
     case 4: Main_OnCommand(40286, 0); AutoScroll(); break;  // Track: Go to previous track
     case 5: {

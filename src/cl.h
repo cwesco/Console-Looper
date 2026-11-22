@@ -62,6 +62,13 @@ struct RecordSession {
   bool manual_stop = false;
 };
 
+struct LastRecording {
+  std::string guid;
+  std::string path;
+  double start = 0.0;
+  std::optional<Staged> prev;  // what the cell held before this recording
+};
+
 struct State {
   bool active = false;  // true while the window is open ("script running")
 
@@ -83,6 +90,14 @@ struct State {
 
   // internal cell-to-cell copy drag (Cmd/Ctrl + drag)
   std::string cell_drag_source_guid;
+
+  // launch/stop feel (saved per project)
+  int quant_index = 4;          // see kQuant in engine.cpp (default: 1 bar)
+  bool fade_on_launch = true;
+  bool fade_on_stop = true;
+  int fade_in_ms = 10;
+  int fade_out_ms = 10;
+  std::optional<LastRecording> last_recording;
 
   // recording (v4.5)
   int record_bar_length = 2;  // 1..16, set by the slider next to Rec
@@ -113,6 +128,9 @@ void Engine_HandleMidiValue(int val);      // the get_action_context "val" path
 void Engine_EnterLearn(int target, const char* label);
 void Engine_CancelLearn(const char* msg);  // msg may be null
 
+const char* QuantLabel(int index);
+int QuantCount();
+void SettingsChanged();  // persist launch/stop settings
 void LaunchClip(MediaTrack* tr, const std::string& guid);
 void StopCell(MediaTrack* tr, const std::string& guid);
 void LoadClipDialog(const std::string& guid);

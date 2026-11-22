@@ -27,6 +27,23 @@ Stop cell (deletes queued items the playhead never reached, trims the playing on
 handling (same delete/trim), Launch/Launch 4, grab/load/drop/Cmd-drag copy, MIDI learn, per-project cell memory
 (same `ConsoleLooper` ext-state keys).
 
+## Launch/stop feel, docked controls, Grab
+* **Relaunch while playing (Ableton-style):** clicking/triggering a cell that is already playing restarts it from its
+  beginning on the next grid point; the old pass is cut exactly there (with a fade-out) and the new one fades in.
+  *(Launch 4 still only launches cells that aren't playing.)*
+* **Musical quantise** for launch, relaunch, cell stop and the transport Stop: None, 1/8, 1/4, 1/2, 1 Bar (default),
+  2 Bars, 4 Bars (cycle with the Q button). Recording keeps its bar grid.
+* **Fades:** optional fade-in on launch and fade-out on stop, each with its own length (0–500 ms, default 10 ms, both on).
+  Applied as the item's own fade, so it is visible/editable in REAPER. Turning a fade off writes 0 (no fade).
+* **Docked layout:** when docked the UI is centred in the docker and an extra panel appears below it:
+  *Undo Rec*, *Q: …*, *Fade In: On/Off*, *Fade Out: On/Off* and two fade-length sliders. Right-click any of them to
+  MIDI-learn. The same four functions are also actions (Undo last recording, Cycle quantize, Toggle fade-in/fade-out)
+  so they work when floating too. Settings are saved per project (`Quantize`, `FadeInMs`, `FadeOutMs`, `FadeOnLaunch`, `FadeOnStop`).
+* **Undo Rec** removes the last recorded loop (all its repetitions) and restores whatever the cell held before; pressing
+  it during a recording cancels the recording. The audio file stays on disk.
+* **Grab** now takes the *selected clip* (item), exactly as it appears — a trimmed clip keeps its offset/length — and puts it
+  in that clip's own track cell. Nothing selected = nothing grabbed.
+
 ## Fixes for your reported issues
 * **Floating by default**, docking optional (see above).
 * **Rapid launch/stop**: items queued ahead of the playhead are now deleted by *Stop cell* and on transport stop; the
