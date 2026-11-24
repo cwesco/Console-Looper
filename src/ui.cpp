@@ -29,7 +29,7 @@ namespace {
 HWND g_hwnd = nullptr;
 int g_mx = 0, g_my = 0;      // mouse, in layout coordinates (client minus origin)
 double g_ox = 0, g_oy = 0;   // layout origin: centres the UI inside a docker
-const int kBlockH = 400;     // layout height incl. the extra-controls panel (docked only)
+const int kBlockH = 560;     // layout height incl. the extra-controls panel (docked only)
 bool g_left_down = false;
 
 HFONT g_f14 = nullptr, g_f11 = nullptr, g_f14b = nullptr, g_f16b = nullptr, g_f11b = nullptr, g_f10b = nullptr;
@@ -118,6 +118,9 @@ struct Geo {
   double PanelY(int row) const { return 327 + row * (btn_h + btn_gap); }
   double FadeSliderX(int k) const { return margin + k * 2 * (btn_w + btn_gap); }
   double FadeSliderW() const { return 2 * btn_w + btn_gap; }
+  // per-clip settings panel (docked only), under the global panel
+  double ClipHeaderY() const { return PanelY(2) + btn_h + 10; }
+  double ClipRowY(int r) const { return ClipHeaderY() + 18 + r * (btn_h + btn_gap); }
 };
 
 std::vector<MediaTrack*> Tracks() {
@@ -153,7 +156,40 @@ const char* ButtonLabel(int b) {
   return "";
 }
 
-int g_slider = 0;  // 0 none, 1 record bars, 2 fade in, 3 fade out
+int g_slider = 0;  // 0 none, 1 record bars, 2 fade in, 3 fade out, 4 follow chance, 5 follow time, 6 gain, 7 pitch
+bool g_cells_dirty = false;       // clip settings changed while dragging a slider: save on release
+std::string g_pressed_guid;       // cell under the mouse button (for Gate / Repeat release)
+
+// The selected cell's settings (the red-outlined lane), or null when it holds no clip.
+ClipSettings* SelClip(std::string* name_out = nullptr) {
+  MediaTrack* sel = GetSelectedTrack(nullptr, 0);
+  if (!sel) return nullptr;
+  auto it = S.staged.find(TrackGuid(sel));
+  if (it == S.staged.end() || it->second.path.empty()) return nullptr;
+  if (name_out) *name_out = it->second.name;
+  return &it->second.cs;
+}
+
+// Pop-up list at a layout position; returns the chosen index or -1.
+int ChooseMenu(double lx, double ly, const std::vector<std::string>& items, int current) {
+  if (!g_hwnd || items.empty()) return -1;
+  HMENU m = CreatePopupMenu();
+  for (size_t i = 0; i < items.size(); ++i) {
+    MENUITEMINFO mi = {0};
+    mi.cbSize = sizeof(mi);
+    mi.fMask = MIIM_TYPE | MIIM_ID | MIIM_STATE;
+    mi.fType = MFT_STRING;
+    mi.fState = ((int)i == current) ? MFS_CHECKED : 0;
+    mi.wID = (unsigned)i + 1;
+    mi.dwTypeData = const_cast<char*>(items[i].c_str());
+    InsertMenuItem(m, (int)i, TRUE, &mi);
+  }
+  POINT p = {(LONG)(lx + g_ox), (LONG)(ly + g_oy)};
+  ClientToScreen(g_hwnd, &p);
+  const int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, 0, g_hwnd, nullptr);
+  DestroyMenu(m);
+  return cmd > 0 ? cmd - 1 : -1;
+}
 bool g_docked = false;       // true when registered with REAPER's docker
 bool g_recreating = false;   // window is being rebuilt (float <-> dock); keep the engine running
 
@@ -167,8 +203,28 @@ void UpdateSlider(int which, int x) {
     const int bars = std::max(1, std::min(16, (int)std::floor(pct * 15.99) + 1));
     if (bars != S.record_bar_length) {
       S.record_bar_length = bars;
-      SaveCellMemory();
+      SettingsChanged();
     }
+  } else if (which >= 4) {
+    ClipSettings* c = SelClip();
+    if (!c) return;
+    double sx, sw;
+    if (which == 4) { sx = g.FadeSliderX(1); sw = g.FadeSliderW(); }
+    else if (which == 5) { sx = g.FadeSliderX(0); sw = g.FadeSliderW(); }
+    else { sx = g.BtnX(which == 6 ? 2 : 3); sw = g.btn_w; }
+    const double pct = std::max(0.0, std::min(1.0, (x - sx) / sw));
+    if (which == 4) {
+      c->fa_chance = (int)std::lround(pct * 100.0);
+    } else if (which == 5) {
+      c->fa_bars = (int)std::lround(pct * 32.0);
+    } else if (which == 6) {
+      double db = std::round((-24.0 + pct * 36.0) * 2.0) / 2.0;  // 0.5 dB steps
+      if (std::fabs(db) < 0.5) db = 0.0;
+      c->gain_db = db;
+    } else {
+      c->transpose = (int)std::lround(-12.0 + pct * 24.0);
+    }
+    g_cells_dirty = true;
   } else {
     const int k = which == 2 ? 0 : 1;
     const double pct = std::max(0.0, std::min(1.0, (x - g.FadeSliderX(k)) / g.FadeSliderW()));
@@ -205,7 +261,8 @@ void OnLeftDown(int x, int y) {
         S.cell_drag_source_guid = guid;
       } else {
         SetOnlyTrackSelected(tr);
-        LaunchClip(tr, guid);
+        g_pressed_guid = guid;
+        Engine_CellPress(tr, guid);
       }
     }
   }
@@ -229,10 +286,71 @@ void OnLeftDown(int x, int y) {
         UpdateSlider(g_slider, x);
       }
     }
+    {  // row 2: auto-warp toggle, stop all clips
+      const double by = g.PanelY(2);
+      if (x > g.BtnX(0) && x < g.BtnX(0) + g.btn_w && y > by && y < by + g.btn_h) Engine_DoAction(27);
+      if (x > g.BtnX(1) && x < g.BtnX(1) + g.btn_w && y > by && y < by + g.btn_h) Engine_DoAction(28);
+    }
+    ClipSettings* c = SelClip();
+    if (c) {  // ---- per-clip settings
+      auto inside = [&](double bx, double by, double w) { return x > bx && x < bx + w && y > by && y < by + g.btn_h; };
+      bool changed = false;
+      const double r0 = g.ClipRowY(0), r1 = g.ClipRowY(1), r2 = g.ClipRowY(2);
+      if (inside(g.BtnX(0), r0, g.btn_w)) {
+        std::vector<std::string> it;
+        for (int i = 0; i < LM_COUNT; ++i) it.push_back(LaunchModeLabel(i));
+        const int ch = ChooseMenu(g.BtnX(0), r0 + g.btn_h, it, c->mode);
+        if (ch >= 0) { c->mode = ch; changed = true; }
+      } else if (inside(g.BtnX(1), r0, g.btn_w)) {
+        c->legato = !c->legato;
+        changed = true;
+      } else if (inside(g.BtnX(2), r0, g.btn_w)) {
+        std::vector<std::string> it = {std::string("Global (") + QuantLabel(S.quant_index) + ")"};
+        for (int i = 0; i < QuantCount(); ++i) it.push_back(QuantLabel(i));
+        const int ch = ChooseMenu(g.BtnX(2), r0 + g.btn_h, it, c->quant + 1);
+        if (ch >= 0) { c->quant = ch - 1; changed = true; }
+      } else if (inside(g.BtnX(3), r0, g.btn_w)) {
+        const std::vector<std::string> it = {"Global", "Off", "On"};
+        const int ch = ChooseMenu(g.BtnX(3), r0 + g.btn_h, it, c->warp);
+        if (ch >= 0) { c->warp = ch; changed = true; }
+      } else if (inside(g.BtnX(0), r1, g.btn_w) || inside(g.BtnX(1), r1, g.btn_w)) {
+        const bool is_a = inside(g.BtnX(0), r1, g.btn_w);
+        std::vector<std::string> it;
+        for (int i = 0; i < FA_COUNT; ++i) it.push_back(FollowActionLabel(i));
+        const int ch = ChooseMenu(g.BtnX(is_a ? 0 : 1), r1 + g.btn_h, it, is_a ? c->fa_a : c->fa_b);
+        if (ch >= 0) { (is_a ? c->fa_a : c->fa_b) = ch; changed = true; }
+      } else if (x >= g.FadeSliderX(1) && x <= g.FadeSliderX(1) + g.FadeSliderW() && y >= r1 && y <= r1 + g.btn_h) {
+        g_slider = 4;
+        UpdateSlider(4, x);
+      } else if (x >= g.FadeSliderX(0) && x <= g.FadeSliderX(0) + g.FadeSliderW() && y >= r2 && y <= r2 + g.btn_h) {
+        g_slider = 5;
+        UpdateSlider(5, x);
+      } else if (inside(g.BtnX(2), r2, g.btn_w)) {
+        g_slider = 6;
+        UpdateSlider(6, x);
+      } else if (inside(g.BtnX(3), r2, g.btn_w)) {
+        g_slider = 7;
+        UpdateSlider(7, x);
+      }
+      if (changed) {
+        SaveCellMemory();
+        // a menu is modal: make sure the button state is clean afterwards
+        ReleaseCapture();
+        g_left_down = false;
+      }
+    }
   }
 }
 
 void OnLeftUp(int x, int y) {
+  if (!g_pressed_guid.empty()) {  // Gate / Repeat launch modes need the release
+    Engine_CellRelease(g_pressed_guid);
+    g_pressed_guid.clear();
+  }
+  if (g_cells_dirty) {
+    g_cells_dirty = false;
+    SaveCellMemory();
+  }
   if (S.cell_drag_source_guid.empty()) return;
   const Geo g;
   const auto tracks = Tracks();
@@ -292,6 +410,17 @@ bool OnRightDown(int x, int y) {
       const double bx = g.BtnX(k), by = g.PanelY(0);
       if (x > bx && x < bx + g.btn_w && y > by && y < by + g.btn_h) {
         Engine_EnterLearn(23 + k, names[k]);
+        return true;
+      }
+    }
+    {
+      const double by = g.PanelY(2);
+      if (x > g.BtnX(0) && x < g.BtnX(0) + g.btn_w && y > by && y < by + g.btn_h) {
+        Engine_EnterLearn(27, "Auto-warp toggle");
+        return true;
+      }
+      if (x > g.BtnX(1) && x < g.BtnX(1) + g.btn_w && y > by && y < by + g.btn_h) {
+        Engine_EnterLearn(28, "Stop all clips");
         return true;
       }
     }
@@ -381,8 +510,16 @@ void Paint(HWND hwnd) {
 
     const Col strip = Over(Col{0, 0, 0}, 0.3, cell);
     Fill(dc, g.margin + 10, yp + 22, g.cell_w - 20, 16, strip);
-    TextAt(dc, g_f11, g.margin + 14, yp + 23, g.cell_w - 28, st ? st->name.c_str() : "[Empty]",
-           Over(Col{1, 1, 1}, st ? 0.8 : 0.3, strip));
+    {
+      std::string label = st ? st->name : std::string("[Empty]");
+      if (st && st->warp_rate && !st->stopped) {
+        char wb[32];
+        snprintf(wb, sizeof(wb), "  (warp %.2fx)", 1.0 / *st->warp_rate);
+        label += wb;
+      }
+      TextAt(dc, g_f11, g.margin + 14, yp + 23, g.cell_w - 28, label.c_str(),
+             Over(Col{1, 1, 1}, st ? 0.8 : 0.3, strip));
+    }
 
     // load (+) button
     Fill(dc, g.load_x, yp, g.load_btn_w, g.rect_h, GRID);
@@ -395,6 +532,28 @@ void Paint(HWND hwnd) {
     TextCentered(dc, g_f16b, g.stop_x, yp, g.stop_btn_w, g.rect_h, "X", Over(Col{1, 1, 1}, 0.8, stop_col));
 
     if (st && !st->path.empty()) Dot(dc, g.margin + g.cell_w - 8, yp + 8, 4, Col{1, 0.8, 0});
+
+    // clip progress through the current pass (or a blinking bar while queued for its launch point)
+    if (st && st->last_end && st->item_len && *st->item_len > 0 && !st->stopped && playing) {
+      const double pass_start = *st->last_end - *st->item_len;
+      if (play_pos >= pass_start) {
+        const double frac = std::max(0.0, std::min(1.0, (play_pos - pass_start) / *st->item_len));
+        Fill(dc, g.margin, yp + g.rect_h - 4, g.cell_w * frac, 3, Over(Col{1, 1, 1}, 0.85, cell));
+      } else {
+        Fill(dc, g.margin, yp + g.rect_h - 4, g.cell_w, 3, Over(Col{1, 1, 1}, 0.15 + 0.5 * pulse, cell));
+      }
+    }
+    // small tags: launch mode, legato, follow actions
+    if (st && !st->path.empty()) {
+      std::string tag;
+      if (st->cs.mode == LM_GATE) tag += "G ";
+      else if (st->cs.mode == LM_TOGGLE) tag += "T ";
+      else if (st->cs.mode == LM_REPEAT) tag += "R ";
+      if (st->cs.legato) tag += "L ";
+      if (st->cs.fa_bars > 0 && (st->cs.fa_a != FA_NONE || st->cs.fa_b != FA_NONE)) tag += "FA";
+      if (!tag.empty())
+        TextAt(dc, g_f10b, g.margin + g.cell_w - 62, yp + 6, 48, tag.c_str(), Over(Col{1, 0.8, 0}, 0.9, cell));
+    }
 
     if (S.learn_mode) {
       if (S.learn_target == 12 + i) Frame(dc, g.margin, yp, g.cell_w + 1, g.rect_h + 1, 1, Col{1, 1, 0});
@@ -482,6 +641,69 @@ void Paint(HWND hwnd) {
       snprintf(t, sizeof(t), "%s %d ms", k == 0 ? "In" : "Out", ms);
       TextCentered(dc, g_f10b, sx, py1, sw, g.btn_h, t, Over(Col{1, 1, 1}, 0.9, EMPTY));
     }
+    {  // auto-warp toggle
+      const double py2 = g.PanelY(2), bx = g.BtnX(0);
+      const bool flashing = (S.flash_id == 27 && now - S.flash_time < 0.1);
+      Col c = GRID;
+      if (flashing) c = Over(ACCENT, 0.8, BG);
+      else if (S.auto_warp) c = Over(ACCENT, 0.55, BG);
+      Fill(dc, bx, py2, g.btn_w, g.btn_h, c);
+      if (S.learn_mode && S.learn_target == 27) Frame(dc, bx, py2, g.btn_w + 1, g.btn_h + 1, 1, Col{1, 1, 0});
+      TextCentered(dc, g_f11b, bx, py2, g.btn_w, g.btn_h, S.auto_warp ? "Warp: On" : "Warp: Off", Over(TXT, 0.8, c));
+    }
+    {  // stop all clips (the transport keeps running)
+      const double py2 = g.PanelY(2), bx = g.BtnX(1);
+      const bool flashing = (S.flash_id == 28 && now - S.flash_time < 0.1);
+      Col c = flashing ? Over(ACCENT, 0.8, BG) : GRID;
+      Fill(dc, bx, py2, g.btn_w, g.btn_h, c);
+      if (S.learn_mode && S.learn_target == 28) Frame(dc, bx, py2, g.btn_w + 1, g.btn_h + 1, 1, Col{1, 1, 0});
+      TextCentered(dc, g_f11b, bx, py2, g.btn_w, g.btn_h, "Stop All", Over(TXT, 0.8, c));
+    }
+
+    // ---- per-clip settings for the selected cell
+    {
+      std::string cname;
+      ClipSettings* cs = SelClip(&cname);
+      const double hy = g.ClipHeaderY();
+      const std::string head = cs ? "Clip: " + cname : std::string("Clip settings - select a cell that holds a clip");
+      TextAt(dc, g_f11b, g.margin, (int)hy, kWindowW - 2 * g.margin, head.c_str(), Over(TXT, cs ? 0.9 : 0.5, BG));
+      static ClipSettings none;
+      const ClipSettings& c = cs ? *cs : none;
+      const double dim = cs ? 1.0 : 0.45;
+      const double r0 = g.ClipRowY(0), r1 = g.ClipRowY(1), r2 = g.ClipRowY(2);
+      auto button = [&](double bx, double by, const char* label, bool on) {
+        Col col = on ? Over(ACCENT, 0.55, BG) : GRID;
+        Fill(dc, bx, by, g.btn_w, g.btn_h, col);
+        TextCentered(dc, g_f10b, bx, by, g.btn_w, g.btn_h, label, Over(TXT, 0.8 * dim, col));
+      };
+      auto slider = [&](double sx, double sy, double sw, double pct, const char* label) {
+        Fill(dc, sx, sy, sw, g.btn_h, EMPTY);
+        Fill(dc, sx, sy, std::floor(std::max(0.0, std::min(1.0, pct)) * sw * dim), g.btn_h, Over(ACCENT, 0.6, EMPTY));
+        Frame(dc, sx, sy, sw, g.btn_h, 1, GRID);
+        TextCentered(dc, g_f10b, sx, sy, sw, g.btn_h, label, Over(Col{1, 1, 1}, 0.9 * dim, EMPTY));
+      };
+      char b[64];
+      snprintf(b, sizeof(b), "Mode: %s", LaunchModeLabel(c.mode));
+      button(g.BtnX(0), r0, b, false);
+      button(g.BtnX(1), r0, c.legato ? "Legato: On" : "Legato: Off", c.legato);
+      snprintf(b, sizeof(b), "Q: %s", c.quant < 0 ? "Global" : QuantLabel(c.quant));
+      button(g.BtnX(2), r0, b, c.quant >= 0);
+      snprintf(b, sizeof(b), "Warp: %s", c.warp == 0 ? "Global" : (c.warp == 1 ? "Off" : "On"));
+      button(g.BtnX(3), r0, b, c.warp != 0);
+      snprintf(b, sizeof(b), "A: %s", FollowActionLabel(c.fa_a));
+      button(g.BtnX(0), r1, b, c.fa_a != FA_NONE);
+      snprintf(b, sizeof(b), "B: %s", FollowActionLabel(c.fa_b));
+      button(g.BtnX(1), r1, b, c.fa_b != FA_NONE);
+      snprintf(b, sizeof(b), "Chance  A %d%% / B %d%%", c.fa_chance, 100 - c.fa_chance);
+      slider(g.FadeSliderX(1), r1, g.FadeSliderW(), c.fa_chance / 100.0, b);
+      if (c.fa_bars > 0) snprintf(b, sizeof(b), "Follow after %d bar%s", c.fa_bars, c.fa_bars == 1 ? "" : "s");
+      else snprintf(b, sizeof(b), "Follow actions: Off");
+      slider(g.FadeSliderX(0), r2, g.FadeSliderW(), c.fa_bars / 32.0, b);
+      snprintf(b, sizeof(b), "%+.1f dB", c.gain_db);
+      slider(g.BtnX(2), r2, g.btn_w, (c.gain_db + 24.0) / 36.0, b);
+      snprintf(b, sizeof(b), "%+d st", c.transpose);
+      slider(g.BtnX(3), r2, g.btn_w, (c.transpose + 12.0) / 24.0, b);
+    }
   }
 
   EndPaint(hwnd, &ps);
@@ -504,20 +726,35 @@ void SaveWindowState() {
 
 void ShowContextMenu(HWND hwnd, int x, int y) {
   HMENU m = CreatePopupMenu();
-  static char label[] = "Dock window in Docker";
-  MENUITEMINFO mi = {0};
-  mi.cbSize = sizeof(mi);
-  mi.fMask = MIIM_TYPE | MIIM_ID | MIIM_STATE;
-  mi.fType = MFT_STRING;
-  mi.fState = g_docked ? MFS_CHECKED : 0;
-  mi.wID = 1;
-  mi.dwTypeData = label;
-  InsertMenuItem(m, 0, TRUE, &mi);
+  struct Item { const char* text; bool checked; };
+  const Item items[4] = {{"Dock window in Docker", g_docked},
+                         {"MIDI keys trigger clips", S.midi_keys_on},
+                         {"Quick-map MIDI keys (C D E F launch, G A B C stop)", false},
+                         {"Clear MIDI key mappings", false}};
+  for (int i = 0; i < 4; ++i) {
+    MENUITEMINFO mi = {0};
+    mi.cbSize = sizeof(mi);
+    mi.fMask = MIIM_TYPE | MIIM_ID | MIIM_STATE;
+    mi.fType = MFT_STRING;
+    mi.fState = items[i].checked ? MFS_CHECKED : 0;
+    mi.wID = (unsigned)i + 1;
+    mi.dwTypeData = const_cast<char*>(items[i].text);
+    InsertMenuItem(m, i, TRUE, &mi);
+  }
   POINT p = {x, y};
   ClientToScreen(hwnd, &p);
   const int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, 0, hwnd, nullptr);
   DestroyMenu(m);
-  if (cmd == 1) PostMessage(hwnd, WM_USER + 1001, g_docked ? 0 : 1, 0);  // handled after this message returns
+  if (cmd == 1) {
+    PostMessage(hwnd, WM_USER + 1001, g_docked ? 0 : 1, 0);  // handled after this message returns
+  } else if (cmd == 2) {
+    S.midi_keys_on = !S.midi_keys_on;
+    SettingsChanged();
+  } else if (cmd == 3) {
+    Engine_QuickMapKeys();
+  } else if (cmd == 4) {
+    Engine_ClearKeyMap();
+  }
 }
 
 INT_PTR CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {

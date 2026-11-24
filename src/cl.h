@@ -38,6 +38,25 @@ constexpr double kRecordStopGuard = 0.030;
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
+// Follow actions (what a clip does after its follow time) and launch modes - Ableton style.
+enum FollowAction { FA_NONE = 0, FA_STOP, FA_AGAIN, FA_PREV, FA_NEXT, FA_FIRST, FA_LAST, FA_ANY, FA_OTHER, FA_COUNT };
+enum LaunchMode { LM_TRIGGER = 0, LM_GATE, LM_TOGGLE, LM_REPEAT, LM_COUNT };
+
+// Per-clip settings: saved with the cell in the project and applied whether the window is
+// docked or floating (the docked panel is just where they are edited).
+struct ClipSettings {
+  int mode = LM_TRIGGER;
+  bool legato = false;
+  int quant = -1;        // -1 = use the global launch/stop quantise
+  int warp = 0;          // 0 = global auto-warp setting, 1 = never warp, 2 = always warp
+  double gain_db = 0.0;
+  int transpose = 0;     // semitones (audio clips)
+  int fa_a = FA_NONE;
+  int fa_b = FA_NONE;
+  int fa_chance = 100;   // % chance of action A (B gets the rest)
+  int fa_bars = 0;       // follow time in bars; 0 = follow actions off
+};
+
 struct Staged {
   std::string path;
   std::string name;
@@ -50,7 +69,23 @@ struct Staged {
   // back-to-back items of exactly loop_len (the recorded file has pre-roll/tail around it).
   std::optional<double> src_offset;
   std::optional<double> loop_len;
+  std::optional<double> playrate;  // source playrate of a grabbed (already stretched) clip
+  // A grabbed in-project MIDI item: its full item state, replayed as back-to-back items. MIDI is
+  // never stretched; its length follows the project tempo through its length in quarter notes.
+  std::string midi_chunk;
+  std::optional<double> midi_len_qn;
+  // runtime, set every time the loop is placed (auto-warp may change them)
+  double run_len = 0.0;            // timeline length of one repetition (repeat-mode)
+  double run_rate = 1.0;           // playrate used for the repetitions
+  std::optional<double> warp_rate; // set while auto-warp is stretching this clip (shown in the UI)
   MediaItem* current_item = nullptr;
+
+  ClipSettings cs;
+  // follow-action runtime
+  bool fa_armed = false;
+  double fa_due = 0.0;            // timeline time the action takes effect
+  std::string fa_chain_guid;      // cell handed over to, if that hand-over is already scheduled
+  double fa_chain_time = 0.0;
 };
 
 struct RecordSession {
@@ -67,7 +102,12 @@ struct LastRecording {
   std::string path;
   double start = 0.0;
   std::optional<Staged> prev;  // what the cell held before this recording
+  bool is_midi = false;
 };
+
+// Optional REAPER API (6.20+): recent MIDI input events, including the virtual MIDI keyboard.
+typedef int (*MidiRecentFn)(int idx, char* buf, int* bufsz, int* ts, int* dev, double* projpos, int* loopcnt);
+void Engine_SetMidiRecentApi(MidiRecentFn fn);
 
 struct State {
   bool active = false;  // true while the window is open ("script running")
@@ -95,9 +135,21 @@ struct State {
   int quant_index = 4;          // see kQuant in engine.cpp (default: 1 bar)
   bool fade_on_launch = true;
   bool fade_on_stop = true;
+  bool auto_warp = true;        // stretch loops that don't fit the project tempo onto whole bars
   int fade_in_ms = 10;
   int fade_out_ms = 10;
   std::optional<LastRecording> last_recording;
+
+  // direct MIDI input (notes/CCs from any input, virtual keyboard included)
+  std::map<int, int> note_map;   // (status&0xF0)<<8 | data1  ->  button id
+  bool midi_keys_on = true;      // MIDI keys trigger clips
+  unsigned last_midi_seq = 0;
+  std::string learn_label;
+
+  // launch modes
+  std::string held_guid;     // Gate: cell held down
+  std::string repeat_guid;   // Repeat: cell held down
+  double repeat_next = 0.0;  // Repeat: next retrigger time
 
   // recording (v4.5)
   int record_bar_length = 2;  // 1..16, set by the slider next to Rec
@@ -131,6 +183,14 @@ void Engine_CancelLearn(const char* msg);  // msg may be null
 const char* QuantLabel(int index);
 int QuantCount();
 void SettingsChanged();  // persist launch/stop settings
+const char* FollowActionLabel(int index);
+const char* LaunchModeLabel(int index);
+void Engine_CellPress(MediaTrack* tr, const std::string& guid);   // launch-mode aware press
+void Engine_CellRelease(const std::string& guid);                  // Gate/Repeat release
+void Engine_DoActionRelease(int id);                               // MIDI note-off for actions 13..16
+void Engine_QuickMapKeys();                                        // C D E F launch cells 1-4, G A B C stop them
+void Engine_ClearKeyMap();
+void Engine_StopAll();                                             // stop every cell, transport keeps rolling
 void LaunchClip(MediaTrack* tr, const std::string& guid);
 void StopCell(MediaTrack* tr, const std::string& guid);
 void LoadClipDialog(const std::string& guid);

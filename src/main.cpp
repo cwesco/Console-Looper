@@ -64,10 +64,12 @@ ActionDef g_actions[] = {
   {"CONSOLELOOPER_QUANTIZE",    "Console Looper: Cycle launch/stop quantize", 24, 0, {}},
   {"CONSOLELOOPER_FADE_LAUNCH", "Console Looper: Toggle fade-in on launch", 25, 0, {}},
   {"CONSOLELOOPER_FADE_STOP",   "Console Looper: Toggle fade-out on stop", 26, 0, {}},
+  {"CONSOLELOOPER_AUTOWARP",    "Console Looper: Toggle auto-warp to project tempo", 27, 0, {}},
+  {"CONSOLELOOPER_STOP_ALL",    "Console Looper: Stop all clips (transport keeps running)", 28, 0, {}},
 };
 // clang-format on
 
-bool OnCommand2(KbdSectionInfo*, int command, int val, int /*valhw*/, int /*relmode*/, HWND) {
+bool OnCommand2(KbdSectionInfo*, int command, int val, int valhw, int relmode, HWND) {
   for (const ActionDef& a : g_actions) {
     if (a.cmd == 0 || a.cmd != command) continue;
     if (a.kind == kToggleWindow) {
@@ -76,7 +78,11 @@ bool OnCommand2(KbdSectionInfo*, int command, int val, int /*valhw*/, int /*relm
       Engine_HandleMidiValue(val);
       UI_Redraw();
     } else if (S.active) {
-      Engine_DoAction(a.kind);
+      // MIDI note-off / CC 0 arrives as val 0, val2 -1 (keyboard shortcuts don't): lets Gate and
+      // Repeat launch modes see the release.
+      const bool midi_release = (val == 0 && valhw == -1 && relmode == 0);
+      if (a.kind >= 13 && a.kind <= 16 && midi_release) Engine_DoActionRelease(a.kind);
+      else Engine_DoAction(a.kind);
       UI_Redraw();
     }
     return true;
@@ -137,6 +143,7 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
     if (a.kind == kToggleWindow) g_cmd_toggle = a.cmd;
   }
 
+  Engine_SetMidiRecentApi((MidiRecentFn)rec->GetFunc("MIDI_GetRecentInputEvent"));  // optional (REAPER 6.20+)
   rec->Register("hookcommand2", (void*)OnCommand2);
   rec->Register("toggleaction", (void*)OnToggleAction);
   AddExtensionsMainMenu();

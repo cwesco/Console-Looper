@@ -41,8 +41,66 @@ handling (same delete/trim), Launch/Launch 4, grab/load/drop/Cmd-drag copy, MIDI
   so they work when floating too. Settings are saved per project (`Quantize`, `FadeInMs`, `FadeOutMs`, `FadeOnLaunch`, `FadeOnStop`).
 * **Undo Rec** removes the last recorded loop (all its repetitions) and restores whatever the cell held before; pressing
   it during a recording cancels the recording. The audio file stays on disk.
-* **Grab** now takes the *selected clip* (item), exactly as it appears — a trimmed clip keeps its offset/length — and puts it
-  in that clip's own track cell. Nothing selected = nothing grabbed.
+* **Grab** takes the *selected clip* (item) exactly as it appears — a trimmed clip keeps its offset/length — and puts it into
+  the **selected track's cell** (the red-outlined lane; if no track is selected, the clip's own track). Select the clip in the
+  arrangement, move the cell selection with Up/Down (or click an empty cell), press Grab. Nothing selected = nothing grabbed.
+* **MIDI items** can be grabbed the same way, including in-project MIDI that has no file: the whole item is stored in the cell
+  (saved with the project) and replayed on launch. MIDI follows the project tempo through its length in quarter notes and, like
+  audio, is time-stretched (take playrate) onto whole bars by auto-warp when it doesn't fit.
+* **Drag and drop:** files dropped from Finder (and from REAPER's Media Explorer, which drags files) onto a lane are supported.
+  Dragging an item straight out of the arrangement is not something REAPER passes to extension windows — use Grab.
+
+## Triggering clips from MIDI keys / the virtual MIDI keyboard
+Notes and CCs are read straight from REAPER's MIDI input history (needs REAPER 6.20+), so the **Virtual MIDI Keyboard** (View ->
+Virtual MIDI Keyboard) and hardware both work - no Action List mapping and no track arming needed. Mapping is by **note number**
+(the old "MIDI/OSC input" action could only see velocity, so every key at the same velocity looked identical).
+* Right-click empty space in the window -> **Quick-map MIDI keys**: C4 D4 E4 F4 launch cells 1-4, G4 A4 B4 C5 stop cells 1-4,
+  D5 = Stop All. (REAPER names note 60 "C4".)
+* Or **learn**: right-click any control (cell, Stop, button, scroll bar, docked panel buttons), then play a key. The console shows
+  `Mapped MIDI note 60 (C4) to Cell 1 LAUNCH`. Mappings are saved with the project (`NOTE_*`).
+* Note-off is seen by Gate / Repeat launch modes. Keys are ignored while recording (so you can play the keyboard to record) and
+  can be switched off with *MIDI keys trigger clips* in the same right-click menu.
+* If nothing happens: check the console for the learn message; make sure the keyboard window is open and that
+  Preferences -> MIDI Devices doesn't have the input disabled.
+
+## Clip settings, follow actions, launch modes (docked panel)
+When docked, a **Clip** panel under the global controls edits the *selected cell* (the red-outlined lane). The settings are saved with
+the cell in the project (`Cell_n_cs`) and apply whether the window is docked or floating. Replacing a cell's clip (drop, Grab,
+Record) keeps the cell's settings; Cmd-drag copy copies them.
+* **Follow actions:** after *N bars* (slider, 0 = off) the clip runs action **A** or **B** (chance slider): Stop, Play Again,
+  Previous, Next, First, Last, Any, Other. Previous/Next/First/Last/Any/Other pick among the cells that hold a clip, in track order
+  (they wrap). The hand-over is placed ahead of time, so the old clip ends exactly where the new one begins; the selection and
+  edit cursor are not moved. Stopping the clip before the follow time cancels the scheduled hand-over.
+* **Launch modes:** *Trigger* (default), *Toggle* (press again = stop), *Gate* (plays while held; release stops, also before it
+  has started), *Repeat* (retriggers on the grid while held; release stops). Mouse press/release is used in the window; for
+  mapped MIDI the note-off must reach the action (value 0, second value -1).
+* **Legato:** the clip takes over at the phase of the clip that is playing (the one launched last, or the one handing over via a
+  follow action) instead of starting from its beginning; launching a clip that is already playing does nothing.
+* **Quantise override / Warp (Global, Off, On) / Gain / Transpose** per clip. Changes apply the next time the clip is (re)launched.
+  Transpose uses the take pitch, so it affects audio only.
+* **Stop All** (docked button + action): stops every cell on its grid with fades; the transport keeps running.
+* **Clip progress:** a bar along the bottom of each playing cell (blinking while a launch is queued); small tags show
+  launch mode (G/T/R), legato (L) and follow actions (FA).
+
+## MIDI recording (virtual keyboard)
+Recording MIDI now follows the same exact-bar scheme as audio: the recorded item is trimmed to the bars with REAPER's own MIDI
+extents, the whole item is kept as the cell's content and replayed as back-to-back items (no source looping, so no drift).
+To use the virtual keyboard: set the track's input to *MIDI -> Virtual MIDI keyboard* (or All MIDI inputs), open the keyboard
+(View -> Virtual MIDI Keyboard), press Rec. Notes played in the 100 ms before the first bar line are not part of the loop.
+
+## Auto-warp
+Clips that don't fit the project tempo are time-stretched onto whole bars when they are launched (take playrate,
+pitch preserved, project-default stretch algorithm — change it in Project Settings → Media/Stretch).
+* Works from the clip's natural length: the bar count that needs the least stretch (1, 2, 3, 4, 6, 8, 12, 16, 24 or 32 bars)
+  is chosen, and the loop repeats at exactly that length so it stays on the grid.
+* Applies to audio, MIDI (files and grabbed items) and your own recorded loops: a loop recorded at 120 BPM follows if you later change the project to
+  100 BPM (it's re-fitted every time it is launched or relaunched).
+* Already-matching clips (within 0.1 %) are left untouched; anything that would need more than ~43 % stretch (one-shots,
+  non-loops) is left at its natural speed. Cells show `(warp 1.21x)` while a clip is being stretched.
+* **Warp: On/Off** button in the docked panel, or the action *Toggle auto-warp to project tempo*. Saved per project (`AutoWarp`).
+* Grab now also remembers a clip's own playrate, so a stretched clip keeps its speed.
+* Limitation: it uses the clip's length, not transient/tempo analysis; a loop that isn't a whole number of bars at its native
+  tempo (e.g. 3.5 bars) will be fitted to the nearest bar count.
 
 ## Fixes for your reported issues
 * **Floating by default**, docking optional (see above).
