@@ -12,6 +12,7 @@
 #include "cl.h"
 
 #include <cstdio>
+#include <cstring>
 
 HINSTANCE g_hInst = nullptr;
 
@@ -59,18 +60,30 @@ ActionDef g_actions[] = {
   {"CONSOLELOOPER_STOP_4", "Console Looper: Stop cell 4", 20, 0, {}},
   {"CONSOLELOOPER_SCROLL_UP",   "Console Looper: Scroll cells up", 21, 0, {}},
   {"CONSOLELOOPER_SCROLL_DOWN", "Console Looper: Scroll cells down", 22, 0, {}},
+  {"CONSOLELOOPER_UNDO_REC",    "Console Looper: Undo last recording", 23, 0, {}},
+  {"CONSOLELOOPER_QUANTIZE",    "Console Looper: Cycle launch/stop quantize", 24, 0, {}},
+  {"CONSOLELOOPER_FADE_LAUNCH", "Console Looper: Toggle fade-in on launch", 25, 0, {}},
+  {"CONSOLELOOPER_FADE_STOP",   "Console Looper: Toggle fade-out on stop", 26, 0, {}},
+  {"CONSOLELOOPER_AUTOWARP",    "Console Looper: Toggle auto-warp to project tempo", 27, 0, {}},
+  {"CONSOLELOOPER_STOP_ALL",    "Console Looper: Stop all clips (transport keeps running)", 28, 0, {}},
 };
 // clang-format on
 
-bool OnCommand2(KbdSectionInfo*, int command, int val, int /*valhw*/, int /*relmode*/, HWND) {
+bool OnCommand2(KbdSectionInfo*, int command, int val, int valhw, int relmode, HWND) {
   for (const ActionDef& a : g_actions) {
     if (a.cmd == 0 || a.cmd != command) continue;
     if (a.kind == kToggleWindow) {
       UI_Toggle();
     } else if (a.kind == kMidiInput) {
       Engine_HandleMidiValue(val);
+      UI_Redraw();
     } else if (S.active) {
-      Engine_DoAction(a.kind);
+      // MIDI note-off / CC 0 arrives as val 0, val2 -1 (keyboard shortcuts don't): lets Gate and
+      // Repeat launch modes see the release.
+      const bool midi_release = (val == 0 && valhw == -1 && relmode == 0);
+      if (a.kind >= 13 && a.kind <= 16 && midi_release) Engine_DoActionRelease(a.kind);
+      else Engine_DoAction(a.kind);
+      UI_Redraw();
     }
     return true;
   }
@@ -80,6 +93,25 @@ bool OnCommand2(KbdSectionInfo*, int command, int val, int /*valhw*/, int /*relm
 int OnToggleAction(int command_id) {
   if (command_id == g_cmd_toggle) return UI_IsOpen() ? 1 : 0;
   return -1;
+}
+
+
+// Puts "Console Looper" in REAPER's Extensions menu (created via AddExtensionsMainMenu).
+void OnCustomMenu(const char* menuidstr, void* menu, int flag) {
+  if (!menuidstr || strcmp(menuidstr, "Main extensions") != 0 || !menu || !g_cmd_toggle) return;
+  HMENU hm = (HMENU)menu;
+  if (flag == 0) {
+    static char label[] = "Console Looper";
+    MENUITEMINFO mi = {0};
+    mi.cbSize = sizeof(mi);
+    mi.fMask = MIIM_TYPE | MIIM_ID;
+    mi.fType = MFT_STRING;
+    mi.wID = g_cmd_toggle;
+    mi.dwTypeData = label;
+    InsertMenuItem(hm, GetMenuItemCount(hm), TRUE, &mi);
+  } else if (flag == 1) {
+    CheckMenuItem(hm, g_cmd_toggle, MF_BYCOMMAND | (UI_IsOpen() ? MF_CHECKED : MF_UNCHECKED));
+  }
 }
 
 void OnTimer() {
@@ -111,8 +143,11 @@ extern "C" REAPER_PLUGIN_DLL_EXPORT int REAPER_PLUGIN_ENTRYPOINT(REAPER_PLUGIN_H
     if (a.kind == kToggleWindow) g_cmd_toggle = a.cmd;
   }
 
+  Engine_SetMidiRecentApi((MidiRecentFn)rec->GetFunc("MIDI_GetRecentInputEvent"));  // optional (REAPER 6.20+)
   rec->Register("hookcommand2", (void*)OnCommand2);
   rec->Register("toggleaction", (void*)OnToggleAction);
+  AddExtensionsMainMenu();
+  rec->Register("hookcustommenu", (void*)OnCustomMenu);
   rec->Register("timer", (void*)OnTimer);
   return 1;
 }

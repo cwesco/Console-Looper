@@ -11,6 +11,9 @@
 #endif
 
 #define REAPERAPI_MINIMAL
+#define REAPERAPI_WANT_AddExtensionsMainMenu
+#define REAPERAPI_WANT_AddMediaItemToTrack
+#define REAPERAPI_WANT_AddTakeToMediaItem
 #define REAPERAPI_WANT_ColorFromNative
 #define REAPERAPI_WANT_CountTrackMediaItems
 #define REAPERAPI_WANT_CountTracks
@@ -25,11 +28,14 @@
 #define REAPERAPI_WANT_GetActiveTake
 #define REAPERAPI_WANT_GetCursorPosition
 #define REAPERAPI_WANT_GetExtState
+#define REAPERAPI_WANT_GetItemStateChunk
 #define REAPERAPI_WANT_GetMainHwnd
 #define REAPERAPI_WANT_GetMediaItemInfo_Value
 #define REAPERAPI_WANT_GetMediaItemTakeInfo_Value
 #define REAPERAPI_WANT_GetMediaItemTake_Source
+#define REAPERAPI_WANT_GetMediaItem_Track
 #define REAPERAPI_WANT_GetMediaSourceFileName
+#define REAPERAPI_WANT_GetMediaSourceLength
 #define REAPERAPI_WANT_GetMediaTrackInfo_Value
 #define REAPERAPI_WANT_GetPlayPosition
 #define REAPERAPI_WANT_GetPlayPosition2
@@ -37,8 +43,11 @@
 #define REAPERAPI_WANT_GetProjExtState
 #define REAPERAPI_WANT_GetSelectedMediaItem
 #define REAPERAPI_WANT_GetSelectedTrack
+#define REAPERAPI_WANT_GetSetMediaItemTakeInfo
+#define REAPERAPI_WANT_GetSetMediaItemTakeInfo_String
 #define REAPERAPI_WANT_GetSetMediaTrackInfo_String
 #define REAPERAPI_WANT_GetTakeName
+#define REAPERAPI_WANT_GetToggleCommandState
 #define REAPERAPI_WANT_GetTrack
 #define REAPERAPI_WANT_GetTrackColor
 #define REAPERAPI_WANT_GetTrackGUID
@@ -47,21 +56,30 @@
 #define REAPERAPI_WANT_GetUserFileNameForRead
 #define REAPERAPI_WANT_InsertMedia
 #define REAPERAPI_WANT_InsertTrackAtIndex
+#define REAPERAPI_WANT_MIDI_SetItemExtents
 #define REAPERAPI_WANT_Main_OnCommand
+#define REAPERAPI_WANT_PCM_Source_CreateFromFile
+#define REAPERAPI_WANT_PCM_Source_Destroy
 #define REAPERAPI_WANT_RefreshToolbar2
 #define REAPERAPI_WANT_SetEditCurPos
 #define REAPERAPI_WANT_SetExtState
+#define REAPERAPI_WANT_SetItemStateChunk
 #define REAPERAPI_WANT_SetMediaItemInfo_Value
 #define REAPERAPI_WANT_SetMediaItemTakeInfo_Value
 #define REAPERAPI_WANT_SetMediaTrackInfo_Value
 #define REAPERAPI_WANT_SetOnlyTrackSelected
 #define REAPERAPI_WANT_SetProjExtState
 #define REAPERAPI_WANT_ShowConsoleMsg
+#define REAPERAPI_WANT_TakeIsMIDI
+#define REAPERAPI_WANT_TimeMap2_QNToTime
 #define REAPERAPI_WANT_TimeMap2_timeToBeats
+#define REAPERAPI_WANT_TimeMap2_timeToQN
 #define REAPERAPI_WANT_TimeMap_GetMeasureInfo
+#define REAPERAPI_WANT_TrackList_AdjustWindows
 #define REAPERAPI_WANT_Undo_BeginBlock
 #define REAPERAPI_WANT_Undo_EndBlock
 #define REAPERAPI_WANT_UpdateArrange
+#define REAPERAPI_WANT_UpdateItemInProject
 #define REAPERAPI_WANT_ValidatePtr
 #define REAPERAPI_WANT_ValidatePtr2
 #define REAPERAPI_WANT_guidToString
