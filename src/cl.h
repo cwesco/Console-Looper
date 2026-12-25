@@ -18,7 +18,7 @@ constexpr double kLoopLookahead   = 2.0;   // LOOP_LOOKAHEAD
 constexpr int    kLoopRepeatCount = 10;    // LOOP_REPEAT_COUNT
 constexpr double kLearnTimeout    = 5.0;   // LEARN_MODE_TIMEOUT (seconds)
 constexpr int    kWindowW         = 350;   // W
-constexpr int    kWindowH         = 325;   // H
+constexpr int    kWindowH         = 357;   // taller cells (v5.7)
 
 // ---------------------------------------------------------------------------
 // Timing constants (new in the extension - see README "Timing changes")
@@ -136,8 +136,8 @@ struct State {
   bool fade_on_launch = true;
   bool fade_on_stop = true;
   bool auto_warp = true;        // stretch loops that don't fit the project tempo onto whole bars
-  int fade_in_ms = 10;
-  int fade_out_ms = 10;
+  int fade_in_ms = 0;   // no automatic fades (v5.7)
+  int fade_out_ms = 0;
   std::optional<LastRecording> last_recording;
 
   // direct MIDI input (notes/CCs from any input, virtual keyboard included)
@@ -145,6 +145,8 @@ struct State {
   bool midi_keys_on = true;      // MIDI keys trigger clips
   unsigned last_midi_seq = 0;
   std::string learn_label;
+
+  double delete_armed_at = -10.0;  // first click of the two-click track delete
 
   // launch modes
   std::string held_guid;     // Gate: cell held down
@@ -198,6 +200,7 @@ void CopyCellTo(const std::string& src_guid, const std::string& dst_guid);
 void AssignFileToCell(const std::string& guid, const char* path);
 void SaveCellMemory();
 double ClampScroll(double v);
+bool CellMissing(const Staged& st);  // the cell's file is no longer on disk
 
 // ---------------------------------------------------------------------------
 // Window (ui.cpp)

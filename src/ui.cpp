@@ -47,7 +47,66 @@ const Col BG{0.10, 0.10, 0.11}, GRID{0.14, 0.14, 0.15}, TXT{0.70, 0.70, 0.72},
 Col Over(const Col& fg, double a, const Col& bg) {
   return {fg.r * a + bg.r * (1 - a), fg.g * a + bg.g * (1 - a), fg.b * a + bg.b * (1 - a)};
 }
-COLORREF CR(const Col& c) {
+// ---- themes (v5.7) ------------------------------------------------------------
+const char* const kThemeNames[] = {"Default", "REAPER", "Able", "Bit", "Adaptive"};
+int g_theme = -1;
+struct Palette { Col bg, grid, button, border, dim, text, accent; };
+Col Hex(int v) { return {((v >> 16) & 255) / 255.0, ((v >> 8) & 255) / 255.0, (v & 255) / 255.0}; }
+Col MixCol(const Col& a, const Col& b, double t) { return {a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t}; }
+double Luma(const Col& c) { return 0.299 * c.r + 0.587 * c.g + 0.114 * c.b; }
+
+Col NativeCol(const char* key, int fallback) {
+  const int n = GetThemeColor ? GetThemeColor(key, 0) : -1;
+  if (n < 0) return Hex(fallback);
+  int r = 0, g = 0, b = 0;
+  ColorFromNative(n, &r, &g, &b);
+  return {r / 255.0, g / 255.0, b / 255.0};
+}
+
+Palette ThemePalette() {
+  if (g_theme == 1) return {Hex(0x333333), Hex(0x404040), Hex(0x4F4F4F), Hex(0x6B6B6B), Hex(0xB8B8B8), Hex(0xE6E6E6), Hex(0x1ABD99)};
+  if (g_theme == 2) return {Hex(0xA5A5A5), Hex(0x999999), Hex(0xBCBCBC), Hex(0x292929), Hex(0x2A2A2A), Hex(0x111111), Hex(0xFFB52B)};
+  if (g_theme == 3) return {Hex(0x2B2B2B), Hex(0x393939), Hex(0x545454), Hex(0x6B6B6B), Hex(0xB4B4B4), Hex(0xDCDCDC), Hex(0xE0781C)};
+  const Col bg = NativeCol("col_main_bg2", 0x333333);
+  Col text = NativeCol("col_main_text2", 0xE6E6E6);
+  if (std::fabs(Luma(bg) - Luma(text)) < 0.4) text = Hex(Luma(bg) > 0.5 ? 0x111111 : 0xEBEBEB);
+  return {bg, MixCol(bg, text, 0.07), MixCol(bg, text, 0.15), MixCol(bg, text, 0.30), MixCol(bg, text, 0.80), text,
+          NativeCol("col_toolbar_text_on", 0x1ABD99)};
+}
+
+void LoadTheme() {
+  if (g_theme >= 0) return;
+  g_theme = 0;
+  const char* v = GetExtState ? GetExtState("ConsoleLooperTheme", "name") : "";
+  for (int i = 0; v && i < 5; ++i)
+    if (!strcmp(v, kThemeNames[i])) g_theme = i;
+}
+
+Col Themed(const Col& c) {
+  if (g_theme <= 0) return c;
+  const Palette p = ThemePalette();
+  const double spread = std::max({c.r, c.g, c.b}) - std::min({c.r, c.g, c.b}), l = Luma(c);
+  if (c.b > c.r + 0.08 && c.b >= c.g - 0.02 && spread < 0.38) {  // slate blue -> accent
+    const double k = std::max(0.6, std::min(1.15, l / 0.5));
+    return {std::min(1.0, p.accent.r * k), std::min(1.0, p.accent.g * k), std::min(1.0, p.accent.b * k)};
+  }
+  if (spread >= 0.12) return c;  // status and track colours are kept
+  const double at[] = {0.0, 0.10, 0.14, 0.21, 0.32, 0.70, 0.92, 1.01};
+  const Col to[] = {p.bg, p.bg, p.grid, p.button, p.border, p.dim, p.text, p.text};
+  for (int i = 1; i < 8; ++i)
+    if (l <= at[i]) return MixCol(to[i - 1], to[i], (l - at[i - 1]) / (at[i] - at[i - 1]));
+  return p.text;
+}
+
+std::string Upper(const char* s) {
+  std::string u(s);
+  for (char& ch : u)
+    if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 32);
+  return u;
+}
+
+COLORREF CR(const Col& in) {
+  const Col c = Themed(in);
   auto q = [](double v) { return (int)(std::max(0.0, std::min(1.0, v)) * 255.0 + 0.5); };
   return RGB(q(c.r), q(c.g), q(c.b));
 }
@@ -82,20 +141,20 @@ void TextAt(HDC dc, HFONT f, int x, int y, int w, const char* s, const Col& c) {
   SetBkMode(dc, TRANSPARENT);
   SetTextColor(dc, CR(c));
   RECT r = {x + (int)g_ox, y + (int)g_oy, x + (int)g_ox + w, y + (int)g_oy + 24};
-  DrawText(dc, s, -1, &r, DT_LEFT | DT_TOP | DT_NOPREFIX | DT_SINGLELINE);
+  DrawText(dc, Upper(s).c_str(), -1, &r, DT_LEFT | DT_TOP | DT_NOPREFIX | DT_SINGLELINE);
 }
 void TextCentered(HDC dc, HFONT f, double x, double y, double w, double h, const char* s, const Col& c) {
   SelectObject(dc, f);
   SetBkMode(dc, TRANSPARENT);
   SetTextColor(dc, CR(c));
   RECT r = {(int)(x + g_ox), (int)(y + g_oy), (int)(x + g_ox + w), (int)(y + g_oy + h)};
-  DrawText(dc, s, -1, &r, DT_CENTER | DT_VCENTER | DT_NOPREFIX | DT_SINGLELINE);
+  DrawText(dc, Upper(s).c_str(), -1, &r, DT_CENTER | DT_VCENTER | DT_NOPREFIX | DT_SINGLELINE);
 }
 
 // ---- geometry (identical numbers to the Lua layout) ---------------------------
 struct Geo {
-  int margin = 11, sb_w = 12, rect_h = 44, stop_btn_w = 30, load_btn_w = 16;
-  int btn_gap = 5, btn_h = 30, grid_y = 220;
+  int margin = 11, sb_w = 12, rect_h = 52, stop_btn_w = 30, load_btn_w = 16;
+  int btn_gap = 5, btn_h = 30, grid_y = 252;
   int list_w, stop_x, cell_w, load_x, sb_x, sb_total_h;
   double btn_w;
   Geo() {
@@ -115,7 +174,7 @@ struct Geo {
   double SliderX() const { return BtnX(6) + BtnW(6) + 3; }
   double SliderW() const { return btn_w - BtnW(6) - 3; }
   // extra-controls panel (docked only): row 0 = 4 buttons, row 1 = two wide fade sliders
-  double PanelY(int row) const { return 327 + row * (btn_h + btn_gap); }
+  double PanelY(int row) const { return kWindowH + 2 + row * (btn_h + btn_gap); }
   double FadeSliderX(int k) const { return margin + k * 2 * (btn_w + btn_gap); }
   double FadeSliderW() const { return 2 * btn_w + btn_gap; }
   // per-clip settings panel (docked only), under the global panel
@@ -135,13 +194,45 @@ MediaTrack* LaneTrack(const std::vector<MediaTrack*>& t, int lane) {
   return (idx >= 1 && idx <= (int)t.size()) ? t[idx - 1] : nullptr;
 }
 
+// min/max pairs per file, built once
+const std::vector<std::pair<float, float>>& Peaks(const std::string& path) {
+  static std::map<std::string, std::vector<std::pair<float, float>>> cache;
+  auto found = cache.find(path);
+  if (found != cache.end()) return found->second;
+  auto& out = cache[path];
+  if (!PCM_Source_CreateFromFile || !PCM_Source_GetPeaks) return out;
+  PCM_source* src = PCM_Source_CreateFromFile(path.c_str());
+  if (!src) return out;
+  bool qn = false;
+  const double len = GetMediaSourceLength(src, &qn);
+  const int ch = std::max(1, GetMediaSourceNumChannels(src)), n = 96;
+  if (len > 0 && !qn) {
+    if (PCM_Source_BuildPeaks(src, 0)) {
+      while (PCM_Source_BuildPeaks(src, 1)) {}
+      PCM_Source_BuildPeaks(src, 2);
+    }
+    std::vector<double> buf((size_t)n * ch * 2, 0.0);
+    if ((PCM_Source_GetPeaks(src, n / len, 0.0, ch, n, 0, buf.data()) & 0xFFFFF) > 0)
+      for (int i = 0; i < n; ++i) {
+        double mx = 0, mn = 0;
+        for (int c = 0; c < ch; ++c) {
+          mx = std::max(mx, buf[(size_t)i * ch + c]);
+          mn = std::min(mn, buf[(size_t)(n + i) * ch + c]);
+        }
+        out.push_back({(float)std::max(-1.0, mn), (float)std::min(1.0, mx)});
+      }
+  }
+  PCM_Source_Destroy(src);
+  return out;
+}
+
 const char* ButtonLabel(int b) {
   switch (b) {
     case 1: return "+";
     case 2: return "Grab";
     case 3: return "Launch 4";
     case 4: return "Up";
-    case 5: return "-";
+    case 5: return Now() - S.delete_armed_at < 1.5 ? "Sure?" : "-";
     case 6: return "Clear Sel";
     case 7:
       if (S.recording_session && S.recording_session->manual_stop) return "Stop...";
@@ -792,6 +883,7 @@ void Paint(HWND hwnd) {
 
   RECT cr;
   GetClientRect(hwnd, &cr);
+  LoadTheme();
   UpdateLayout(hwnd);
   FillRaw(dc, 0, 0, std::max<double>(std::abs(cr.right - cr.left), kWindowW), std::max<double>(std::abs(cr.bottom - cr.top), kWindowH), BG);
 
@@ -832,19 +924,33 @@ void Paint(HWND hwnd) {
 
     char tbuf[32];
     snprintf(tbuf, sizeof(tbuf), "Track %d", tr_idx);
-    TextAt(dc, g_f14, g.margin + 10, yp + 6, g.cell_w - 20, tbuf, Col{1, 1, 1});
+    TextAt(dc, g_f11, g.margin + 8, yp + 2, 80, tbuf, Col{1, 1, 1});
+    char tname[256] = "";
+    GetSetMediaTrackInfo_String(tr, "P_NAME", tname, false);
+    if (tname[0] && Upper(tname) != Upper(tbuf))
+      TextAt(dc, g_f11, g.margin + 62, yp + 2, g.cell_w - 90, ("[" + std::string(tname) + "]").c_str(), Col{1, 1, 1});
+    const bool missing = st && CellMissing(*st);
+    if (st && !missing && !st->path.empty()) {
+      const auto& pk = Peaks(st->path);
+      for (size_t k = 0; k < pk.size(); ++k) {
+        const double wx = g.margin + 2 + k * (g.cell_w - 4.0) / pk.size(), mid = yp + 25.0;
+        const double top = mid - pk[k].second * 10.0;
+        Fill(dc, wx, top, 2, std::max(1.0, mid - pk[k].first * 10.0 - top), Over(Col{0.68, 0.74, 0.84}, 0.6, cell));
+      }
+    }
 
     const Col strip = Over(Col{0, 0, 0}, 0.3, cell);
-    Fill(dc, g.margin + 10, yp + 22, g.cell_w - 20, 16, strip);
+    Fill(dc, g.margin + 8, yp + 35, g.cell_w - 16, 13, strip);
     {
       std::string label = st ? st->name : std::string("[Empty]");
+      if (missing) label = "MISSING: " + label;
       if (st && st->warp_rate && !st->stopped) {
         char wb[32];
         snprintf(wb, sizeof(wb), "  (warp %.2fx)", 1.0 / *st->warp_rate);
         label += wb;
       }
-      TextAt(dc, g_f11, g.margin + 14, yp + 23, g.cell_w - 28, label.c_str(),
-             Over(Col{1, 1, 1}, st ? 0.8 : 0.3, strip));
+      TextAt(dc, g_f11, g.margin + 11, yp + 36, g.cell_w - 22, label.c_str(),
+             missing ? Col{1.0, 0.35, 0.3} : Over(Col{1, 1, 1}, st ? 0.8 : 0.3, strip));
     }
 
     // load (+) button
@@ -857,7 +963,7 @@ void Paint(HWND hwnd) {
     Fill(dc, g.stop_x, yp, g.stop_btn_w, g.rect_h, stop_col);
     TextCentered(dc, g_f16b, g.stop_x, yp, g.stop_btn_w, g.rect_h, "X", Over(Col{1, 1, 1}, 0.8, stop_col));
 
-    if (st && !st->path.empty()) Dot(dc, g.margin + g.cell_w - 8, yp + 8, 4, Col{1, 0.8, 0});
+    if (st && !st->path.empty()) Dot(dc, g.margin + g.cell_w - 8, yp + 7, 3, Col{1, 0.8, 0});
 
     // clip progress through the current pass (or a blinking bar while queued for its launch point)
     if (st && st->last_end && st->item_len && *st->item_len > 0 && !st->stopped && playing) {
@@ -878,7 +984,7 @@ void Paint(HWND hwnd) {
       if (st->cs.legato) tag += "L ";
       if (st->cs.fa_bars > 0 && (st->cs.fa_a != FA_NONE || st->cs.fa_b != FA_NONE)) tag += "FA";
       if (!tag.empty())
-        TextAt(dc, g_f10b, g.margin + g.cell_w - 62, yp + 6, 48, tag.c_str(), Over(Col{1, 0.8, 0}, 0.9, cell));
+        TextAt(dc, g_f10b, g.margin + g.cell_w - 62, yp + 14, 48, tag.c_str(), Over(Col{1, 0.8, 0}, 0.9, cell));
     }
 
     if (S.learn_mode) {
@@ -979,6 +1085,16 @@ void ShowContextMenu(HWND hwnd, int x, int y) {
     mi.dwTypeData = const_cast<char*>(items[i].text);
     InsertMenuItem(m, i, TRUE, &mi);
   }
+  {
+    const std::string label = std::string("Theme: ") + kThemeNames[std::max(0, g_theme)] + " (click for next)";
+    MENUITEMINFO mi = {0};
+    mi.cbSize = sizeof(mi);
+    mi.fMask = MIIM_TYPE | MIIM_ID | MIIM_STATE;
+    mi.fType = MFT_STRING;
+    mi.wID = 5;
+    mi.dwTypeData = const_cast<char*>(label.c_str());
+    InsertMenuItem(m, 4, TRUE, &mi);
+  }
   POINT p = {x, y};
   ClientToScreen(hwnd, &p);
   const int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, 0, hwnd, nullptr);
@@ -992,6 +1108,10 @@ void ShowContextMenu(HWND hwnd, int x, int y) {
     Engine_QuickMapKeys();
   } else if (cmd == 4) {
     Engine_ClearKeyMap();
+  } else if (cmd == 5) {
+    g_theme = (g_theme + 1) % 5;
+    SetExtState("ConsoleLooperTheme", "name", kThemeNames[g_theme], true);
+    InvalidateRect(hwnd, nullptr, FALSE);
   }
 }
 
@@ -1029,6 +1149,7 @@ INT_PTR CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       g_slider = 0;
       OnLeftUp(g_mx, g_my);
       UI_Redraw();
+      if (!S.learn_mode) SetFocus(GetMainHwnd());  // REAPER shortcuts keep working
       return 0;
     case WM_RBUTTONDOWN:
       SetFocus(hwnd);

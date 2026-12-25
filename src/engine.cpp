@@ -175,6 +175,16 @@ static double NextGridTimeQ(double pos, int qidx) {
   return TimeMap2_QNToTime(nullptr, std::ceil(qn / q.qn - 1e-4) * q.qn);
 }
 static double NextGridTime(double pos) { return NextGridTimeQ(pos, S.quant_index); }
+// Next bar line or bar midpoint (relaunch of a playing clip at the 1 Bar setting)
+static double NextHalfBar(double pos) {
+  const int m = MeasureAt(pos + 0.0005);
+  const double a = MeasureStart(m), b = MeasureStart(m + 1), mid = a + (b - a) / 2.0;
+  if (pos <= a + 0.001) return a;
+  return pos <= mid + 0.001 ? mid : b;
+}
+bool CellMissing(const Staged& st) {
+  return st.midi_chunk.empty() && !st.path.empty() && file_exists && !file_exists(st.path.c_str());
+}
 static int EffQuant(const Staged& st) { return st.cs.quant >= 0 ? st.cs.quant : S.quant_index; }
 static double BarLenAt(double t) {
   const int m = MeasureAt(t + 0.0005);
@@ -366,7 +376,7 @@ static void LoadCellMemory() {
     S.quant_index = v[0] ? std::max(0, std::min(atoi(v), QuantCount() - 1)) : 4;
     v[0] = 0;
     GetProjExtState(nullptr, kExt, "FadeInMs", v, sizeof(v));
-    S.fade_in_ms = v[0] ? std::max(0, std::min(atoi(v), 500)) : 10;
+    S.fade_in_ms = v[0] ? std::max(0, std::min(atoi(v), 500)) : 0;
     v[0] = 0;
     GetProjExtState(nullptr, kExt, "FadeOutMs", v, sizeof(v));
     S.fade_out_ms = v[0] ? std::max(0, std::min(atoi(v), 500)) : 10;
@@ -874,12 +884,13 @@ void LaunchClip(MediaTrack* tr, const std::string& guid) {
   auto it = S.staged.find(guid);
   if (it == S.staged.end() || it->second.path.empty()) return;
   Staged& st = it->second;
+  if (CellMissing(st)) return;  // never cut a playing loop for a file that is gone
   const int qidx = EffQuant(st);
 
   if (st.last_end && st.is_looping && !st.stopped) {
     if (!IsPlaying()) return;
     if (st.cs.legato) return;  // legato: re-launching the clip that is playing changes nothing
-    RelaunchAt(tr, guid, st, NextGridTimeQ(SchedulePos(), qidx), 0.0);
+    RelaunchAt(tr, guid, st, qidx == 4 ? NextHalfBar(SchedulePos()) : NextGridTimeQ(SchedulePos(), qidx), 0.0);
     return;
   }
 
@@ -1902,7 +1913,10 @@ void Engine_DoAction(int id) {
     case 4: Main_OnCommand(40286, 0); AutoScroll(); break;  // Track: Go to previous track
     case 5: {
       const int count = CountTracks(nullptr);
-      if (count > 0) {
+      if (Now() - S.delete_armed_at >= 1.5) {
+        S.delete_armed_at = Now();  // first press only arms it
+      } else if (count > 0) {
+        S.delete_armed_at = -10.0;
         DeleteTrack(GetTrack(nullptr, count - 1));
         S.scroll_y = ClampScroll(S.scroll_y);
         RefreshTrackViews();

@@ -84,5 +84,10 @@
 #define REAPERAPI_WANT_ValidatePtr2
 #define REAPERAPI_WANT_guidToString
 #define REAPERAPI_WANT_time_precise
+#define REAPERAPI_WANT_file_exists
+#define REAPERAPI_WANT_GetThemeColor
+#define REAPERAPI_WANT_GetMediaSourceNumChannels
+#define REAPERAPI_WANT_PCM_Source_BuildPeaks
+#define REAPERAPI_WANT_PCM_Source_GetPeaks
 #include "reaper_plugin.h"
 #include "reaper_plugin_functions.h"

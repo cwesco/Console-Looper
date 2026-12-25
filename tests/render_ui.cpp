@@ -87,6 +87,7 @@ int main(int argc,char** argv){
   GetProjExtState=[](ReaProject*,const char*,const char*,char* b,int){ b[0]=0; return 0; };
   EnumProjExtState=[](ReaProject*,const char*,int,char*,int,char*,int){ return false; };
   time_precise=[](){ return 100.0; };
+  GetSetMediaTrackInfo_String=[](MediaTrack* t,const char*,char* b,bool)->bool{ strcpy(b, t==(MediaTrack*)g_tr[0]?"Drums":""); return true; };
   GetMainHwnd=[]()->HWND{ return (HWND)0x9; };
   GetExtState=[](const char*,const char* k)->const char*{ return strcmp(k,"dockmode")==0?(dock_idx>=0?"1":"0"):""; };
   SetExtState=[](const char*,const char*,const char*,bool){};

@@ -215,16 +215,16 @@ int main() {
     MItem* q=g_tracks[0]->items.front();
     CHECK(g_tracks[0]->items.size()==10 && NEAR(q->pos,2.0)&&NEAR(q->len,2.0)&&NEAR(q->startoffs,0.09),"relaunch: %zu items, pos=%f len=%f offs=%f",g_tracks[0]->items.size(),q->pos,q->len,q->startoffs); }
 
-  printf("T8: relaunch a PLAYING clip mid-playback: old pass cut at next bar (with fade-out), new pass starts there (fade-in)\n");
+  printf("T8: relaunch a PLAYING clip mid-playback: old pass cut at next half bar (with fade-out), new pass starts there (fade-in)\n");
   for(auto* i:g_tracks[0]->items) delete i; g_tracks[0]->items.clear();
   S.staged[g0]=st; g_state=1; g_play_pos=1.0; S.prev_play_state=1; S.fade_on_launch=true; S.fade_on_stop=true; S.fade_in_ms=10; S.fade_out_ms=10;
   LaunchClip((MediaTrack*)g_tracks[0], g0);           // first pass at 2.0
   g_play_pos=2.5; LaunchClip((MediaTrack*)g_tracks[0], g0);   // click again while playing
   CHECK(g_tracks[0]->items.size()==2,"2 items (%zu)",g_tracks[0]->items.size());
   { MItem* a=g_tracks[0]->items[0]; MItem* b=g_tracks[0]->items[1];
-    CHECK(NEAR(a->pos,2.0)&&NEAR(a->len,2.0),"old pass cut at 4.0: len=%f",a->len);
+    CHECK(NEAR(a->pos,2.0)&&NEAR(a->len,1.0),"old pass cut at 3.0: len=%f",a->len);
     CHECK(NEAR(a->fout,0.010),"old pass fades out: %f",a->fout);
-    CHECK(NEAR(b->pos,4.0)&&NEAR(b->fin,0.010),"new pass at 4.0 with fade-in: pos=%f fin=%f",b->pos,b->fin);
+    CHECK(NEAR(b->pos,3.0)&&NEAR(b->fin,0.010),"new pass at 3.0 with fade-in: pos=%f fin=%f",b->pos,b->fin);
     CHECK(S.staged[g0].last_end && !S.staged[g0].stopped,"cell playing"); }
 
   printf("T9: fades disabled -> no fades written\n");
