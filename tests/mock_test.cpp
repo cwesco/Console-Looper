@@ -505,6 +505,19 @@ int main() {
   Engine_ClearKeyMap(); CHECK(S.note_map.empty(),"mappings cleared");
   Engine_SetMidiRecentApi(nullptr);
 
+  printf("V57: one-shot, quantise bits, audition, clear all\n");
+  reset_all(); S.auto_warp=false;
+  { Staged o; o.path="/x/o.wav"; o.name="o"; o.cs.oneshot=true; S.staged[g0]=o; g_play_pos=1.0; LaunchClip((MediaTrack*)g_tracks[0], g0);
+    CHECK(g_tracks[0]->items.size()==1 && !g_tracks[0]->items[0]->loop,"one-shot placed once, not looped");
+    g_play_pos=50.0; Engine_Tick(); CHECK(S.staged[g0].stopped,"one-shot finishes"); }
+  reset_all(); S.auto_warp=false; S.quant_mode=0;
+  { Staged o; o.path="/x/o.wav"; o.name="o"; S.staged[g0]=o; g_play_pos=1.0; LaunchClip((MediaTrack*)g_tracks[0], g0);
+    CHECK(!g_tracks[0]->items.empty() && g_tracks[0]->items[0]->pos<1.2,"quantise off launches now"); }
+  S.quant_mode=3; reset_all(); S.auto_warp=false; S.audition=true;
+  { Staged o; o.path="/x/o.wav"; o.name="o"; S.staged[g0]=o; g_play_pos=1.0; LaunchClip((MediaTrack*)g_tracks[0], g0);
+    Engine_ToggleAudition(); CHECK(g_tracks[0]->items.empty() && !S.audition,"leaving audition removes its clips");
+    LaunchClip((MediaTrack*)g_tracks[0], g0); Engine_ClearAll(); CHECK(g_tracks[0]->items.empty() && S.staged[g0].stopped,"clear all media"); }
+
   printf("\n%s (%d failure%s)\n", g_fail?"FAILED":"ALL PASSED", g_fail, g_fail==1?"":"s");
   return g_fail;
 }

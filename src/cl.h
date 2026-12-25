@@ -7,6 +7,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace cl {
 
@@ -18,7 +19,7 @@ constexpr double kLoopLookahead   = 2.0;   // LOOP_LOOKAHEAD
 constexpr int    kLoopRepeatCount = 10;    // LOOP_REPEAT_COUNT
 constexpr double kLearnTimeout    = 5.0;   // LEARN_MODE_TIMEOUT (seconds)
 constexpr int    kWindowW         = 350;   // W
-constexpr int    kWindowH         = 357;   // taller cells (v5.7)
+constexpr int    kWindowH         = 402;   // H (v5.7)
 
 // ---------------------------------------------------------------------------
 // Timing constants (new in the extension - see README "Timing changes")
@@ -55,6 +56,7 @@ struct ClipSettings {
   int fa_b = FA_NONE;
   int fa_chance = 100;   // % chance of action A (B gets the rest)
   int fa_bars = 0;       // follow time in bars; 0 = follow actions off
+  bool oneshot = false;
 };
 
 struct Staged {
@@ -81,6 +83,8 @@ struct Staged {
   MediaItem* current_item = nullptr;
 
   ClipSettings cs;
+  std::optional<double> anchor_qn;          // where the loop started on the grid (warp re-alignment)
+  std::vector<MediaItem*> audition_items;   // removed again in Audition mode
   // follow-action runtime
   bool fa_armed = false;
   double fa_due = 0.0;            // timeline time the action takes effect
@@ -146,6 +150,11 @@ struct State {
   unsigned last_midi_seq = 0;
   std::string learn_label;
 
+  int quant_mode = 3;              // bit 1: quantise start, bit 2: quantise stop
+  bool audition = false;
+  std::string undo_note;
+  double retime_at = 0.0;          // pending warp/tempo re-alignment
+  double last_bpm = 0.0;
   double delete_armed_at = -10.0;  // first click of the two-click track delete
 
   // launch modes
@@ -200,7 +209,15 @@ void CopyCellTo(const std::string& src_guid, const std::string& dst_guid);
 void AssignFileToCell(const std::string& guid, const char* path);
 void SaveCellMemory();
 double ClampScroll(double v);
-bool CellMissing(const Staged& st);  // the cell's file is no longer on disk
+bool CellMissing(const Staged& st);
+void Engine_ToggleAudition();
+void Engine_ClearAll();
+void Engine_Undo();
+void Engine_RequestRetime();
+void Engine_ApplyFades();
+void Engine_ApplyClip(const std::string& guid);
+void Engine_ForgetBinding();
+void Engine_ReleaseHeld();  // the cell's file is no longer on disk
 
 // ---------------------------------------------------------------------------
 // Window (ui.cpp)

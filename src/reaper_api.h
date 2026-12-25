@@ -89,5 +89,9 @@
 #define REAPERAPI_WANT_GetMediaSourceNumChannels
 #define REAPERAPI_WANT_PCM_Source_BuildPeaks
 #define REAPERAPI_WANT_PCM_Source_GetPeaks
+#define REAPERAPI_WANT_Master_GetTempo
+#define REAPERAPI_WANT_Track_GetPeakInfo
+#define REAPERAPI_WANT_Undo_CanUndo2
+#define REAPERAPI_WANT_GetToggleCommandState
 #include "reaper_plugin.h"
 #include "reaper_plugin_functions.h"

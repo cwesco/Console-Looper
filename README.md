@@ -1,5 +1,7 @@
 # Console Looper — REAPER extension (macOS)
 
+> **v5.7 port:** the window now follows the Lua script page for page. Where the notes below mention side panels or older behaviour, [PARITY.md](PARITY.md) is current.
+
 Port of **Console Looper** (v4.5 base, moving toward v5.7: see [PARITY.md](PARITY.md)) to a native extension (`reaper_consolelooper.dylib`).
 
 ## Build & install

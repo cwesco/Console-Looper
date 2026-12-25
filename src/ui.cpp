@@ -1,5 +1,4 @@
-// Console Looper - window (SWELL, dockable via REAPER's docker API).
-// Layout, colours and mouse behaviour follow Draw_Interface() in the Lua script.
+// Console Looper - window. Mirrors Draw_Interface() and its pages in Console_Looper.lua v5.7.
 #ifndef WDL_NO_DEFINE_MINMAX
 #define WDL_NO_DEFINE_MINMAX
 #endif
@@ -16,9 +15,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <functional>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <map>
+#include <string>
 #include <vector>
 
 extern HINSTANCE g_hInst;
@@ -28,28 +29,24 @@ void UI_Recreate(bool docked);
 namespace {
 
 HWND g_hwnd = nullptr;
-int g_mx = 0, g_my = 0;      // mouse, in layout coordinates (client minus origin)
-double g_ox = 0, g_oy = 0;   // layout origin: centres the UI inside a docker
-bool g_left_down = false;
-
-HFONT g_f14 = nullptr, g_f11 = nullptr, g_f14b = nullptr, g_f16b = nullptr, g_f11b = nullptr, g_f10b = nullptr;
-
+bool g_docked = false, g_recreating = false;
+double g_ox = 0;
+HFONT g_f10 = nullptr, g_f11 = nullptr, g_f11b = nullptr, g_f13b = nullptr, g_f14 = nullptr;
 const char* kDockIdent = "ConsoleLooperWindow";
 const char* kWinExt = "ConsoleLooperExt";
 
-// ---- colours (Lua COL table) ------------------------------------------------
-struct Col { double r, g, b; };
-const Col BG{0.10, 0.10, 0.11}, GRID{0.14, 0.14, 0.15}, TXT{0.70, 0.70, 0.72},
-    ACCENT{0.35, 0.45, 0.55}, EMPTY{0.18, 0.18, 0.19};
+enum Page { MAIN, MIXER, GLOBAL, CLIP };
+Page g_page = MAIN;
+bool g_restore_xfade = false;  // REAPER auto-crossfade was on before the looper opened
+bool g_menu = false, g_learn = false;
+double g_clear_armed = -10.0;
+std::string g_copy_guid;
 
-// gfx.set(r,g,b,a) alpha-blends over what is already there; GDI doesn't, so the
-// blend is done by hand against the known underlying colour.
-Col Over(const Col& fg, double a, const Col& bg) {
-  return {fg.r * a + bg.r * (1 - a), fg.g * a + bg.g * (1 - a), fg.b * a + bg.b * (1 - a)};
-}
+struct Col { double r, g, b; };
 // ---- themes (v5.7) ------------------------------------------------------------
 const char* const kThemeNames[] = {"Default", "REAPER", "Able", "Bit", "Adaptive"};
 int g_theme = -1;
+bool g_raw = false;  // draw without theming (corner marks stay white)
 struct Palette { Col bg, grid, button, border, dim, text, accent; };
 Col Hex(int v) { return {((v >> 16) & 255) / 255.0, ((v >> 8) & 255) / 255.0, (v & 255) / 255.0}; }
 Col MixCol(const Col& a, const Col& b, double t) { return {a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t}; }
@@ -106,94 +103,106 @@ std::string Upper(const char* s) {
 }
 
 COLORREF CR(const Col& in) {
-  const Col c = Themed(in);
+  const Col c = g_raw ? in : Themed(in);
   auto q = [](double v) { return (int)(std::max(0.0, std::min(1.0, v)) * 255.0 + 0.5); };
   return RGB(q(c.r), q(c.g), q(c.b));
 }
 
-void FillRaw(HDC dc, double x, double y, double w, double h, const Col& c) {
+
+// ---- drawing ---------------------------------------------------------------
+Col Over(const Col& fg, double a, const Col& bg) { return MixCol(bg, fg, a); }
+void Fill(HDC dc, double x, double y, double w, double h, const Col& c) {
+  if (std::lround(w) <= 0 || std::lround(h) <= 0) return;
   HBRUSH b = CreateSolidBrush(CR(c));
-  RECT r = {(int)std::lround(x), (int)std::lround(y), (int)std::lround(x + w), (int)std::lround(y + h)};
+  RECT r = {(int)std::lround(x + g_ox), (int)std::lround(y), (int)std::lround(x + g_ox + w), (int)std::lround(y + h)};
   FillRect(dc, &r, b);
   DeleteObject(b);
 }
-void Fill(HDC dc, double x, double y, double w, double h, const Col& c) { FillRaw(dc, x + g_ox, y + g_oy, w, h, c); }
-void Frame(HDC dc, double x, double y, double w, double h, int t, const Col& c) {
-  Fill(dc, x, y, w, t, c);
-  Fill(dc, x, y + h - t, w, t, c);
-  Fill(dc, x, y, t, h, c);
-  Fill(dc, x + w - t, y, t, h, c);
+void Frame(HDC dc, double x, double y, double w, double h, const Col& c) {
+  Fill(dc, x, y, w, 1, c); Fill(dc, x, y + h - 1, w, 1, c);
+  Fill(dc, x, y, 1, h, c); Fill(dc, x + w - 1, y, 1, h, c);
 }
-void Dot(HDC dc, int cx, int cy, int rad, const Col& c) {
-  HBRUSH b = CreateSolidBrush(CR(c));
-  HPEN p = CreatePen(PS_SOLID, 1, CR(c));
-  HGDIOBJ ob = SelectObject(dc, b), op = SelectObject(dc, p);
-  cx += (int)g_ox;
-  cy += (int)g_oy;
-  Ellipse(dc, cx - rad, cy - rad, cx + rad + 1, cy + rad + 1);
-  SelectObject(dc, ob);
-  SelectObject(dc, op);
-  DeleteObject(b);
-  DeleteObject(p);
-}
-void TextAt(HDC dc, HFONT f, int x, int y, int w, const char* s, const Col& c) {
+void Text(HDC dc, HFONT f, double x, double y, double w, double h, const std::string& s, const Col& c, bool centre = false) {
   SelectObject(dc, f);
   SetBkMode(dc, TRANSPARENT);
   SetTextColor(dc, CR(c));
-  RECT r = {x + (int)g_ox, y + (int)g_oy, x + (int)g_ox + w, y + (int)g_oy + 24};
-  DrawText(dc, Upper(s).c_str(), -1, &r, DT_LEFT | DT_TOP | DT_NOPREFIX | DT_SINGLELINE);
+  RECT r = {(int)(x + g_ox), (int)y, (int)(x + g_ox + w), (int)(y + h)};
+  DrawText(dc, Upper(s.c_str()).c_str(), -1, &r, (centre ? DT_CENTER | DT_VCENTER : DT_LEFT | DT_TOP) | DT_NOPREFIX | DT_SINGLELINE);
 }
-void TextCentered(HDC dc, HFONT f, double x, double y, double w, double h, const char* s, const Col& c) {
-  SelectObject(dc, f);
-  SetBkMode(dc, TRANSPARENT);
-  SetTextColor(dc, CR(c));
-  RECT r = {(int)(x + g_ox), (int)(y + g_oy), (int)(x + g_ox + w), (int)(y + g_oy + h)};
-  DrawText(dc, Upper(s).c_str(), -1, &r, DT_CENTER | DT_VCENTER | DT_NOPREFIX | DT_SINGLELINE);
+std::string Fmt(const char* f, double v) { char b[64]; snprintf(b, sizeof(b), f, v); return b; }
+
+// ---- hit list: rebuilt by every paint, searched newest first ---------------
+struct Hit {
+  double x, y, w, h;
+  std::function<void(int, int, bool)> left;  // x, y, cmd/ctrl held
+  std::function<void()> right;
+};
+std::vector<Hit> g_hits;
+std::function<void(int, int)> g_drag;  // active knob / slider / fader / scrollbar
+
+void AddHit(double x, double y, double w, double h, std::function<void(int, int, bool)> l, std::function<void()> r = nullptr) {
+  g_hits.push_back({x, y, w, h, std::move(l), std::move(r)});
 }
 
-// ---- geometry (identical numbers to the Lua layout) ---------------------------
-struct Geo {
-  int margin = 11, sb_w = 12, rect_h = 52, stop_btn_w = 30, load_btn_w = 16;
-  int btn_gap = 5, btn_h = 30, grid_y = 252;
-  int list_w, stop_x, cell_w, load_x, sb_x, sb_total_h;
-  double btn_w;
-  Geo() {
-    list_w = kWindowW - margin * 2 - sb_w - 6;
-    stop_x = margin + list_w - stop_btn_w;
-    cell_w = stop_x - margin - load_btn_w - 2;
-    load_x = margin + cell_w + 2;
-    sb_x = kWindowW - margin - sb_w;
-    sb_total_h = rect_h * kViewLimit + 5 * (kViewLimit - 1);
-    btn_w = (kWindowW - margin * 2 - 5 * 3) / 4.0;
-  }
-  int LaneY(int lane) const { return 15 + (lane - 1) * (rect_h + 5); }
-  double BtnX(int i) const { return margin + (i % 4) * (btn_w + btn_gap); }
-  double BtnY(int i) const { return grid_y + (i / 4) * (btn_h + btn_gap); }
-  // v4.5: the Rec button (index 6) is narrower and has a bar-length slider beside it
-  double BtnW(int i) const { return i == 6 ? std::floor(btn_w * 0.58) : btn_w; }
-  double SliderX() const { return BtnX(6) + BtnW(6) + 3; }
-  double SliderW() const { return btn_w - BtnW(6) - 3; }
-  // extra-controls panel (docked only): row 0 = 4 buttons, row 1 = two wide fade sliders
-  double PanelY(int row) const { return kWindowH + 2 + row * (btn_h + btn_gap); }
-  double FadeSliderX(int k) const { return margin + k * 2 * (btn_w + btn_gap); }
-  double FadeSliderW() const { return 2 * btn_w + btn_gap; }
-  // per-clip settings panel (docked only), under the global panel
-  double ClipHeaderY() const { return PanelY(2) + btn_h + 10; }
-  double ClipRowY(int r) const { return ClipHeaderY() + 18 + r * (btn_h + btn_gap); }
-};
+const Col kBg{0.10, 0.10, 0.11}, kGrid{0.14, 0.14, 0.15}, kTxt{0.70, 0.70, 0.72}, kAccent{0.35, 0.45, 0.55},
+    kEmpty{0.18, 0.18, 0.19}, kWhite{0.92, 0.92, 0.94}, kBtn{0.20, 0.21, 0.23}, kRed{1.0, 0.35, 0.3};
+
+void Button(HDC dc, double x, double y, double w, double h, const std::string& label, bool active,
+            std::function<void()> click, std::function<void()> right = nullptr, const Col* col = nullptr, HFONT font = nullptr) {
+  const Col bg = active ? (col ? *col : Col{0.30, 0.36, 0.43}) : kBtn;
+  Fill(dc, x, y, w, h, bg);
+  Frame(dc, x, y, w, h, col ? kWhite : Col{0.30, 0.31, 0.34});
+  Text(dc, font ? font : g_f11b, x, y, w, h, label, kWhite, true);
+  AddHit(x, y, w, h, [click](int, int, bool) { click(); }, std::move(right));
+}
+
+// Knob: drag up/down, double-click resets.
+void Knob(HDC dc, int id, double cx, double top, double r, double val, double lo, double hi, double def,
+          const char* label, const char* fmt, std::function<void(double)> set) {
+  const double cy = top + r, frac = std::max(0.0, std::min(1.0, (val - lo) / (hi - lo)));
+  HBRUSH b = CreateSolidBrush(CR(kBtn));
+  HPEN p = CreatePen(PS_SOLID, 1, CR(kBtn));
+  HGDIOBJ ob = SelectObject(dc, b), op = SelectObject(dc, p);
+  Ellipse(dc, (int)(cx + g_ox - r + 5), (int)(cy - r + 5), (int)(cx + g_ox + r - 5), (int)(cy + r - 5));
+  SelectObject(dc, ob); SelectObject(dc, op);
+  DeleteObject(b); DeleteObject(p);
+  auto stroke = [&](const Col& c, double r0, double r1, double a0, double a1) {
+    HPEN pen = CreatePen(PS_SOLID, 2, CR(c));
+    HGDIOBJ old = SelectObject(dc, pen);
+    MoveToEx(dc, (int)std::lround(cx + g_ox + std::sin(a0) * r0), (int)std::lround(cy - std::cos(a0) * r0), nullptr);
+    LineTo(dc, (int)std::lround(cx + g_ox + std::sin(a1) * r1), (int)std::lround(cy - std::cos(a1) * r1));
+    SelectObject(dc, old);
+    DeleteObject(pen);
+  };
+  const double end = -2.356 + frac * 4.712;
+  for (int i = 0; i < 20; ++i)
+    stroke({0.55, 0.72, 0.90}, r - 2, r - 2, -2.356 + (end + 2.356) * i / 20, -2.356 + (end + 2.356) * (i + 1) / 20);
+  stroke(kWhite, r * 0.25, r - 6, end, end);
+  Text(dc, g_f10, cx - r - 12, top - 16, r * 2 + 24, 14, label, {0.65, 0.67, 0.72}, true);
+  Text(dc, g_f10, cx - r - 12, top + r * 2 + 2, r * 2 + 24, 14, Fmt(fmt, val), kWhite, true);
+  AddHit(cx - r, top, r * 2, r * 2, [=](int, int y, bool) {
+    static int last_id = -1;
+    static double last_time = 0;
+    const bool dbl = last_id == id && Now() - last_time < 0.3;
+    last_id = id;
+    last_time = Now();
+    if (dbl) { set(def); return; }
+    const int y0 = y;
+    g_drag = [=](int, int my) { set(std::max(lo, std::min(hi, val + (y0 - my) * (hi - lo) / 150.0))); };
+  });
+}
 
 std::vector<MediaTrack*> Tracks() {
   std::vector<MediaTrack*> v;
-  const int n = CountTracks(nullptr);
-  for (int i = 0; i < n; ++i) v.push_back(GetTrack(nullptr, i));
+  for (int i = 0; i < CountTracks(nullptr); ++i) v.push_back(GetTrack(nullptr, i));
   return v;
 }
-
-MediaTrack* LaneTrack(const std::vector<MediaTrack*>& t, int lane) {
-  const int idx = (int)std::floor(S.scroll_y) + lane;
-  return (idx >= 1 && idx <= (int)t.size()) ? t[idx - 1] : nullptr;
+int TrackNumber(MediaTrack* tr) {
+  const auto t = Tracks();
+  for (size_t i = 0; i < t.size(); ++i)
+    if (t[i] == tr) return (int)i + 1;
+  return 0;
 }
-
 // min/max pairs per file, built once
 const std::vector<std::pair<float, float>>& Peaks(const std::string& path) {
   static std::map<std::string, std::vector<std::pair<float, float>>> cache;
@@ -226,831 +235,399 @@ const std::vector<std::pair<float, float>>& Peaks(const std::string& path) {
   return out;
 }
 
-const char* ButtonLabel(int b) {
-  switch (b) {
-    case 1: return "+";
-    case 2: return "Grab";
-    case 3: return "Launch 4";
-    case 4: return "Up";
-    case 5: return Now() - S.delete_armed_at < 1.5 ? "Sure?" : "-";
-    case 6: return "Clear Sel";
-    case 7:
-      if (S.recording_session && S.recording_session->manual_stop) return "Stop...";
-      if (S.is_recording_active) return "Stop";
-      return "Rec";
-    case 8: return "Down";
-    case 9: return "< Start";
-    case 10: return S.pending_transport_stop ? "Stopping..." : "Stop";
-    case 11: return "Play";
-    case 12: return "End >";
-  }
-  return "";
-}
 
-int g_slider = 0;  // 0 none, 1 record bars, 2 fade in, 3 fade out, 4 follow chance, 5 follow time, 6 gain, 7 pitch
-bool g_cells_dirty = false;       // clip settings changed while dragging a slider: save on release
-std::string g_pressed_guid;       // cell under the mouse button (for Gate / Repeat release)
+const int M = 11, TOP = 34, RECT_H = 52, LIST_W = 310, FULL_W = 328, PANEL_H = 4 * 52 + 15;
 
-// The selected cell's settings (the red-outlined lane), or null when it holds no clip.
-ClipSettings* SelClip(std::string* name_out = nullptr) {
+// ---- main page -------------------------------------------------------------
+void DrawMain(HDC dc) {
+  const auto tracks = Tracks();
+  const int base = (int)std::floor(S.scroll_y);
+  const bool playing = (GetPlayState() & 1) != 0;
+  const double pos = GetPlayPosition(), pulse = (std::sin(Now() * 8) + 1) / 2;
+  const double stop_x = M + LIST_W - 30, cell_w = stop_x - M - 16 - 2, load_x = M + cell_w + 2;
   MediaTrack* sel = GetSelectedTrack(nullptr, 0);
-  if (!sel) return nullptr;
-  auto it = S.staged.find(TrackGuid(sel));
-  if (it == S.staged.end() || it->second.path.empty()) return nullptr;
-  if (name_out) *name_out = it->second.name;
-  return &it->second.cs;
-}
 
-// Pop-up list at a layout position; returns the chosen index or -1.
-int ChooseMenu(double lx, double ly, const std::vector<std::string>& items, int current) {
-  if (!g_hwnd || items.empty()) return -1;
-  HMENU m = CreatePopupMenu();
-  for (size_t i = 0; i < items.size(); ++i) {
-    MENUITEMINFO mi = {0};
-    mi.cbSize = sizeof(mi);
-    mi.fMask = MIIM_TYPE | MIIM_ID | MIIM_STATE;
-    mi.fType = MFT_STRING;
-    mi.fState = ((int)i == current) ? MFS_CHECKED : 0;
-    mi.wID = (unsigned)i + 1;
-    mi.dwTypeData = const_cast<char*>(items[i].c_str());
-    InsertMenuItem(m, (int)i, TRUE, &mi);
+  for (int i = 0; i < kViewLimit && base + i < (int)tracks.size(); ++i) {
+    MediaTrack* tr = tracks[base + i];
+    const std::string guid = TrackGuid(tr);
+    const double y = TOP + i * (RECT_H + 5);
+    auto it = S.staged.find(guid);
+    const Staged* st = it == S.staged.end() ? nullptr : &it->second;
+    const bool live = st && st->last_end && playing && !st->stopped;
+
+    Col cell = kEmpty;
+    const int native = GetTrackColor(tr);
+    if (native) {
+      int r = 0, g = 0, b = 0;
+      ColorFromNative(native, &r, &g, &b);
+      cell = Over({r / 255.0, g / 255.0, b / 255.0}, live ? 0.55 + pulse * 0.3 : 0.55, kBg);
+    } else if (live) {
+      cell = Over(kAccent, 0.35 + pulse * 0.25, kBg);
+    }
+    Fill(dc, M, y, cell_w, RECT_H, cell);
+
+    const bool missing = st && CellMissing(*st);
+    if (st && !missing && !st->path.empty()) {
+      const auto& pk = Peaks(st->path);
+      for (size_t k = 0; k < pk.size(); ++k) {
+        const double wx = M + 2 + k * (cell_w - 4) / pk.size(), top = y + 24.5 - pk[k].second * 9.5;
+        Fill(dc, wx, top, 2, std::max(1.0, y + 24.5 - pk[k].first * 9.5 - top), Over({0.68, 0.74, 0.84}, 0.6, cell));
+      }
+    }
+    if (live && st->item_len && *st->item_len > 0) {
+      double frac = std::fmod((pos - (*st->last_end - *st->item_len)) / *st->item_len, 1.0);
+      if (frac < 0) frac += 1.0;
+      Fill(dc, M, y + RECT_H - 3, cell_w, 3, {0.05, 0.05, 0.06});
+      Fill(dc, M, y + RECT_H - 3, std::floor(cell_w * frac), 3, {0.95, 0.82, 0.2});
+    }
+    if (sel == tr) Frame(dc, M, y, cell_w, RECT_H, {1, 0, 0});
+
+    const std::string num = "Track " + std::to_string(base + i + 1);
+    Text(dc, g_f11, M + 8, y + 2, 60, 14, num, kWhite);
+    char name[256] = "";
+    GetSetMediaTrackInfo_String(tr, "P_NAME", name, false);
+    if (name[0] && Upper(name) != Upper(num.c_str()))
+      Text(dc, g_f11, M + 68, y + 2, cell_w - 90, 14, "[" + std::string(name) + "]", kWhite);
+
+    Fill(dc, M + 6, y + 35, cell_w - 12, 13, Over({0, 0, 0}, 0.52, cell));
+    std::string badge = st ? st->name : "[Empty]";
+    if (missing) badge = "MISSING: " + badge;
+    Text(dc, g_f10, M + 10, y + 36, cell_w - 20, 12, badge, missing ? kRed : (st ? kWhite : Col{0.5, 0.5, 0.52}));
+
+    if (st) {  // one-shot "1" or loop infinity, white in every theme
+      g_raw = true;
+      Text(dc, g_f11, M + cell_w - 18, y + 1, 16, 14, st->cs.oneshot ? "1" : "\xE2\x88\x9E", {1, 1, 1});
+      g_raw = false;
+    }
+
+    AddHit(M, y, cell_w, RECT_H, [tr, guid](int, int, bool mod) {
+      if (mod && S.staged.count(guid)) { g_copy_guid = guid; return; }
+      SetOnlyTrackSelected(tr);
+      Engine_CellPress(tr, guid);
+    });
+    Fill(dc, load_x, y, 16, RECT_H, kGrid);
+    Text(dc, g_f14, load_x, y, 16, RECT_H, "+", kWhite, true);
+    AddHit(load_x, y, 16, RECT_H, [guid](int, int, bool) { LoadClipDialog(guid); });
+    const Col stop{live ? 0.6 : 0.2, 0.1, 0.1};
+    Fill(dc, stop_x, y, 30, RECT_H, stop);
+    Text(dc, g_f14, stop_x, y, 30, RECT_H, "X", kWhite, true);
+    AddHit(stop_x, y, 30, RECT_H, [tr, guid](int, int, bool) { StopCell(tr, guid); });
   }
-  POINT p = {(LONG)(lx + g_ox), (LONG)(ly + g_oy)};
-  ClientToScreen(g_hwnd, &p);
-  const int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, 0, g_hwnd, nullptr);
-  DestroyMenu(m);
-  return cmd > 0 ? cmd - 1 : -1;
+
+  const double sb_x = kWindowW - M - 12;
+  Fill(dc, sb_x, TOP, 12, PANEL_H, kGrid);
+  const int n = (int)tracks.size();
+  if (n > kViewLimit) {
+    const int max_scroll = n - kViewLimit;
+    const double grab = std::max(10.0, (double)kViewLimit / n * PANEL_H), travel = PANEL_H - grab;
+    const double at = TOP + S.scroll_y / max_scroll * travel;
+    Fill(dc, sb_x + 2, at, 8, grab, {0.4, 0.4, 0.4});
+    AddHit(sb_x, TOP, 12, PANEL_H, [=](int, int y, bool) {
+      const double offset = (y >= at && y <= at + grab) ? y - at : grab / 2;
+      g_drag = [=](int, int my) {
+        const double f = std::max(0.0, std::min(1.0, (my - offset - TOP) / travel));
+        S.scroll_y = std::floor(f * max_scroll + 0.5);
+      };
+      g_drag(0, y);
+    });
+  }
 }
-bool g_docked = false;       // we registered the window with REAPER's docker
-bool g_docked_eff = false;   // the window really is in a docker (REAPER may have docked it itself)
-bool g_recreating = false;   // window is being rebuilt (float <-> dock); keep the engine running
 
-int FadeMsFromPct(double pct) { return (int)std::lround(pct * pct * 500.0); }  // fine control at short fades
-double PctFromFadeMs(int ms) { return std::sqrt(std::max(0, ms) / 500.0); }
+void DrawGrid(HDC dc) {
+  static const char* names[12] = {"+", "Grab", "Launch 4", "Up", "-", "Clear Sel", "Rec", "Down", "< Start", "Stop", "Play", "End >"};
+  const double bw = (kWindowW - M * 2 - 15) / 4.0;
+  for (int i = 0; i < 12; ++i) {
+    const double x = M + (i % 4) * (bw + 5), y = 262 + (i / 4) * 33, w = i == 6 ? std::floor(bw * 0.58) : bw;
+    const bool rec = i == 6 && S.is_recording_active;
+    const bool sure = i == 4 && Now() - S.delete_armed_at < 1.5;
+    const bool flash = S.flash_id == i + 1 && Now() - S.flash_time < 0.1;
+    Fill(dc, x, y, w, 28, rec ? Col{0.8, 0.2, 0.2} : (flash ? kAccent : kGrid));
+    Text(dc, g_f11b, x, y, w, 28, sure ? "Sure?" : (rec ? "Stop" : names[i]), sure ? kRed : kTxt, true);
+    AddHit(x, y, w, 28, [i](int, int, bool) { Engine_DoAction(i + 1); });
+    if (i == 6) {
+      const double sx = x + w + 3, sw = bw - w - 3;
+      Fill(dc, sx, y, sw, 28, kEmpty);
+      Fill(dc, sx, y, std::floor((S.record_bar_length - 1) / 15.0 * sw), 28, Over(kAccent, 0.6, kEmpty));
+      Text(dc, g_f10, sx, y, sw, 28, std::to_string(S.record_bar_length) + "b", kWhite, true);
+      AddHit(sx, y, sw, 28, [sx, sw](int mx, int my, bool) {
+        g_drag = [sx, sw](int px, int) {
+          const double f = std::max(0.0, std::min(1.0, (px - sx) / sw));
+          S.record_bar_length = std::max(1, std::min(16, (int)std::floor(f * 15.99) + 1));
+          SettingsChanged();
+        };
+        g_drag(mx, my);
+      });
+    }
+  }
+}
 
-void UpdateSlider(int which, int x) {
-  if (which != 1) return;
-  const Geo g;
-  const double pct = std::max(0.0, std::min(1.0, (x - g.SliderX()) / g.SliderW()));
-  const int bars = std::max(1, std::min(16, (int)std::floor(pct * 15.99) + 1));
-  if (bars != S.record_bar_length) {
-    S.record_bar_length = bars;
+// ---- mixer -------------------------------------------------------------------
+void DrawMixer(HDC dc) {
+  const auto tracks = Tracks();
+  const int base = (int)std::floor(S.scroll_y);
+  for (int t = 0; t < kViewLimit; ++t) {
+    const double y = TOP + t * (RECT_H + 5);
+    Fill(dc, M, y, FULL_W, RECT_H, {0.16, 0.16, 0.17});
+    Frame(dc, M, y, FULL_W, RECT_H, {0.28, 0.29, 0.32});
+    if (base + t >= (int)tracks.size()) continue;
+    MediaTrack* tr = tracks[base + t];
+    if (GetSelectedTrack(nullptr, 0) == tr) Frame(dc, M, y, FULL_W, RECT_H, {1, 0, 0});
+    AddHit(M, y, 56, RECT_H, [tr](int, int, bool) { SetOnlyTrackSelected(tr); });
+    Text(dc, g_f11b, M + 8, y + 6, 50, 14, "Trk " + std::to_string(base + t + 1), kWhite);
+    const bool muted = GetMediaTrackInfo_Value(tr, "B_MUTE") == 1;
+    Button(dc, M + 8, y + 22, 44, 16, "Mute", muted, [tr, muted] { SetMediaTrackInfo_Value(tr, "B_MUTE", muted ? 0 : 1); });
+    const double mx = M + 60, mw = FULL_W - 56 - 52 - 14;
+    for (int c = 0; c < 2; ++c) {
+      const double peak = Track_GetPeakInfo ? Track_GetPeakInfo(tr, c) : 0.0;
+      const double db = peak > 0 ? 20 * std::log10(peak) : -60.0, f = std::max(0.0, std::min(1.0, (db + 60) / 66));
+      Fill(dc, mx, y + 5 + c * 9, mw, 7, kEmpty);
+      Fill(dc, mx, y + 5 + c * 9, mw * f, 7, db > 0 ? Col{0.85, 0.2, 0.2} : Col{0.2, 0.75, 0.35});
+    }
+    const double vol = GetMediaTrackInfo_Value(tr, "D_VOL");
+    const double db = vol > 0 ? std::max(-60.0, 20 * std::log10(vol)) : -60.0;
+    Fill(dc, mx, y + 31, mw, 4, kGrid);
+    Fill(dc, mx + (db + 60) / 66 * (mw - 8), y + 26, 8, 14, kWhite);
+    Text(dc, g_f10, M + FULL_W - 56, y, 52, RECT_H, db <= -59.9 ? "-inf" : Fmt("%+.1f dB", db), kWhite, true);
+    AddHit(mx, y + 25, mw, 20, [=](int x, int py, bool) {
+      g_drag = [=](int px, int) {
+        const double v = -60 + 66 * std::max(0.0, std::min(1.0, (px - mx) / mw));
+        SetMediaTrackInfo_Value(tr, "D_VOL", v <= -60 ? 0.0 : std::pow(10.0, v / 20));
+      };
+      g_drag(x, py);
+    });
+  }
+}
+
+// ---- global --------------------------------------------------------------------
+void Panel(HDC dc, const Col& frame) {
+  Fill(dc, M, TOP, FULL_W, 324, {0.15, 0.155, 0.165});
+  Frame(dc, M, TOP, FULL_W, 324, frame);
+}
+void DrawGlobal(HDC dc) {
+  Panel(dc, {0.30, 0.31, 0.34});
+  Text(dc, g_f13b, M + 12, TOP + 10, 300, 16, "Global Options", kWhite);
+  const double bw = (FULL_W - 36) / 2;
+  Button(dc, M + 12, TOP + 38, bw, 28, "Undo Last", false, [] { Engine_Undo(); });
+  Button(dc, M + 24 + bw, TOP + 38, bw, 28, "Stop All", false, [] { Engine_DoAction(10); });
+  static const char* q[] = {"Quantize: Off", "Quantize: Start", "Quantize: Stop", "Quantize: Start + Stop"};
+  Button(dc, M + 12, TOP + 76, FULL_W - 24, 28, q[S.quant_mode & 3], S.quant_mode != 0, [] {
+    S.quant_mode = (S.quant_mode + 1) % 4;
     SettingsChanged();
+  });
+  Knob(dc, 201, M + 69, TOP + 146, 24, S.fade_in_ms, 0, 500, 0, "Fade In", "%.0f ms",
+       [](double v) { S.fade_in_ms = (int)std::lround(v); Engine_ApplyFades(); });
+  Knob(dc, 202, M + 179, TOP + 146, 24, S.fade_out_ms, 0, 500, 0, "Fade Out", "%.0f ms",
+       [](double v) { S.fade_out_ms = (int)std::lround(v); Engine_ApplyFades(); });
+  Text(dc, g_f10, M + 12, TOP + 284, 300, 14, S.undo_note, {0.55, 0.57, 0.62});
+  Text(dc, g_f10, M + 12, TOP + 302, 300, 14,
+       Fmt("BPM: %.2f", Master_GetTempo ? Master_GetTempo() : 120.0) + " | Warp: " + (S.auto_warp ? "ON" : "OFF"), {0.55, 0.57, 0.62});
+}
+
+// ---- clip ----------------------------------------------------------------------
+void DrawClip(HDC dc) {
+  Panel(dc, {0.30, 0.31, 0.34});
+  MediaTrack* tr = GetSelectedTrack(nullptr, 0);
+  if (!tr) { Text(dc, g_f13b, M + 12, TOP + 10, 300, 16, "Clip - Select a track", kWhite); return; }
+  const std::string guid = TrackGuid(tr);
+  auto it = S.staged.find(guid);
+  Text(dc, g_f13b, M + 12, TOP + 7, 300, 16, "Track " + std::to_string(TrackNumber(tr)), kWhite);
+  const bool has = it != S.staged.end();
+  Text(dc, g_f11, M + 12, TOP + 24, 300, 14, has ? it->second.name : "[Empty]", {0.68, 0.72, 0.78});
+  if (!has) return;
+  const ClipSettings c = it->second.cs;
+  auto edit = [guid](const std::function<void(ClipSettings&)>& f) {
+    auto s = S.staged.find(guid);
+    if (s == S.staged.end()) return;
+    f(s->second.cs);
+    Engine_ApplyClip(guid);
+    SaveCellMemory();
+  };
+  const double bw = (FULL_W - 36) / 2;
+  Button(dc, M + 12, TOP + 46, bw, 26, c.oneshot ? "One-shot: ON" : "One-shot: OFF", c.oneshot,
+         [edit] { edit([](ClipSettings& s) { s.oneshot = !s.oneshot; }); });
+  Button(dc, M + 24 + bw, TOP + 46, bw, 26, c.quant < 0 ? "Quantize: Global" : (c.quant == 0 ? "Quantize: OFF" : "Quantize: ON"), c.quant >= 0,
+         [edit] { edit([](ClipSettings& s) { s.quant = s.quant < 0 ? 0 : (s.quant == 0 ? 4 : -1); }); });
+  // the script's action list, mapped onto the engine's values
+  static const int kFa[7] = {FA_NONE, FA_STOP, FA_NEXT, FA_PREV, FA_FIRST, FA_LAST, FA_OTHER};
+  static const char* kFaName[7] = {"None", "Stop", "Next", "Prev", "First", "Last", "Random"};
+  auto index = [](int v) { for (int i = 0; i < 7; ++i) if (kFa[i] == v) return i; return 0; };
+  const int a = index(c.fa_a), b = index(c.fa_b);
+  Button(dc, M + 12, TOP + 88, bw, 26, std::string("A: ") + kFaName[a], a > 0,
+         [edit, a] { edit([a](ClipSettings& s) { s.fa_a = kFa[(a + 1) % 7]; }); });
+  Button(dc, M + 24 + bw, TOP + 88, bw, 26, std::string("B: ") + kFaName[b], b > 0,
+         [edit, b] { edit([b](ClipSettings& s) { s.fa_b = kFa[(b + 1) % 7]; }); });
+  Button(dc, M + 12, TOP + 222, FULL_W - 24, 26, c.legato ? "Relaunch: Legato" : "Relaunch: From start", c.legato,
+         [edit] { edit([](ClipSettings& s) { s.legato = !s.legato; }); });
+  Knob(dc, 301, M + 44, TOP + 152, 22, 100 - c.fa_chance, 0, 100, 0, "Chance", "%.0f%%",
+       [edit](double v) { edit([v](ClipSettings& s) { s.fa_chance = 100 - (int)std::lround(v); }); });
+  Knob(dc, 302, M + 120, TOP + 152, 22, c.fa_bars, 0, 16, 0, "Follow", "%.0f",
+       [edit](double v) { edit([v](ClipSettings& s) { s.fa_bars = (int)std::lround(v); }); });
+  const double vol = GetMediaTrackInfo_Value(tr, "D_VOL"), db = vol > 0 ? std::max(-60.0, 20 * std::log10(vol)) : -60.0;
+  Knob(dc, 303, M + 196, TOP + 152, 22, db, -60, 6, 0, "Gain", "%+.0f",
+       [tr](double v) { SetMediaTrackInfo_Value(tr, "D_VOL", v <= -60 ? 0.0 : std::pow(10.0, v / 20)); });
+  Knob(dc, 304, M + 272, TOP + 152, 22, c.transpose, -12, 12, 0, "Pitch", "%+.0f st",
+       [edit](double v) { edit([v](ClipSettings& s) { s.transpose = (int)std::lround(v); }); });
+}
+
+// ---- MIDI learn ------------------------------------------------------------------
+std::string Binding(int id) {
+  for (const auto& kv : S.note_map)
+    if (kv.second == id) { char b[24]; snprintf(b, sizeof(b), "%02X:%d", kv.first >> 8, kv.first & 255); return b; }
+  for (const auto& kv : S.midi_map)
+    if (kv.second == id) return "V:" + std::to_string(kv.first);
+  return "OFF";
+}
+void DrawLearn(HDC dc) {
+  Panel(dc, {1.0, 0.82, 0.0});
+  Text(dc, g_f11b, M + 10, TOP + 8, 240, 14, "Click A Button/Wiggle Knob", {1.0, 0.85, 0.2});
+  Button(dc, M + FULL_W - 60, TOP + 5, 52, 20, "Close", true, [] { g_learn = false; Engine_CancelLearn(nullptr); });
+  struct Group { const char* title; std::vector<std::pair<int, int>> rows; };
+  static const Group groups[] = {
+      {"Cells: Launch / X (Stop)", {{13, 17}, {14, 18}, {15, 19}, {16, 20}}},
+      {"Looping", {{7, 3}, {2, 6}}},
+      {"Transport", {{11, 10}, {9, 12}}},
+      {"Navigate", {{4, 8}, {21, 22}, {23, 0}}},
+      {"Tracks", {{1, 5}}}};
+  static const std::map<int, const char*> names = {
+      {1, "+"}, {2, "Grab"}, {3, "Launch 4"}, {4, "Up"}, {5, "-"}, {6, "Clear Sel"}, {7, "Rec"}, {8, "Down"}, {9, "< Start"},
+      {10, "Stop"}, {11, "Play"}, {12, "End >"}, {13, "Cell 1"}, {14, "Cell 2"}, {15, "Cell 3"}, {16, "Cell 4"},
+      {17, "Cell 1 X"}, {18, "Cell 2 X"}, {19, "Cell 3 X"}, {20, "Cell 4 X"}, {21, "Scroll Up"}, {22, "Scroll Down"}, {23, "Scrollbar"}};
+  const double bw = (FULL_W - 21) / 2;
+  double y = TOP + 29;
+  for (const Group& g : groups) {
+    Text(dc, g_f10, M + 10, y + 1, 250, 12, g.title, {1.0, 0.85, 0.2});
+    y += 12;
+    for (const auto& row : g.rows) {
+      const int ids[2] = {row.first, row.second};
+      for (int col = 0; col < 2; ++col) {
+        const int id = ids[col];
+        if (!id) continue;
+        const char* nm = names.at(id);
+        const bool armed = S.learn_mode && S.learn_target == id;
+        static const Col gold{0.95, 0.78, 0.05};
+        Button(dc, M + 8 + col * (bw + 5), y, bw, 17, std::string(nm) + " [" + Binding(id) + "]", armed,
+               [id, nm, armed] { if (armed) Engine_CancelLearn(nullptr); else Engine_EnterLearn(id, nm); },
+               [id] {
+                 for (auto i = S.note_map.begin(); i != S.note_map.end();) i = i->second == id ? S.note_map.erase(i) : std::next(i);
+                 for (auto i = S.midi_map.begin(); i != S.midi_map.end();) i = i->second == id ? S.midi_map.erase(i) : std::next(i);
+                 Engine_ForgetBinding();
+               },
+               armed ? &gold : nullptr, g_f10);
+      }
+      y += 19;
+    }
   }
 }
 
-// ---- input --------------------------------------------------------------------
-// ============================ docked panels ==================================================
-// When docked, the free space left and right of the main block holds the extra controls:
-// the global ones on the left, the selected clip's settings on the right - as knobs, LED
-// buttons and pickers with small graphics that follow the values. If the dock is too narrow
-// for that, the two panels are stacked below the main block instead.
-struct PanelLayout {
-  bool active = false;  // panels are shown at all
-  bool side = true;
-  double lx = 0, ly = 0, lw = 0, lh = 0;  // left panel, in layout coordinates (main block = 0,0 .. 350,325)
-  double rx = 0, ry = 0, rw = 0, rh = 0;  // right panel
-};
-PanelLayout g_lay;
-int g_knob = -1;          // widget index being dragged
-int g_knob_y0 = 0;
-double g_knob_v0 = 0.0;
+// ---- menu bar, menu, bottom row ---------------------------------------------------
+void DrawMenu(HDC dc) {
+  Fill(dc, M, 30, 185, 198, {0.11, 0.115, 0.125});
+  Frame(dc, M, 30, 185, 198, {0.38, 0.42, 0.48});
+  AddHit(0, 0, kWindowW, kWindowH, [](int, int, bool) { g_menu = false; });  // click outside closes
+  const bool sure = Now() - g_clear_armed < 1.5;
+  const std::string rows[8] = {
+      std::string("Switch Mode (") + (S.audition ? "AUDITION" : "PRINT") + ")",
+      sure ? "Click again to confirm" : "Clear All Media",
+      g_learn ? "MIDI Learn (Close)" : "MIDI Learn",
+      std::string("MIDI Map: ") + (S.midi_keys_on ? "ON" : "OFF"),
+      std::string("Warp: ") + (S.auto_warp ? "ON" : "OFF"),
+      std::string("Dock: ") + (g_docked ? "ON" : "OFF"),
+      std::string("Theme: ") + kThemeNames[std::max(0, g_theme)],
+      "Close"};
+  for (int i = 0; i < 8; ++i) {
+    const double y = 34 + i * 24;
+    const Col c = (i == 7 || (i == 1 && sure)) ? kRed : (i == 2 ? Col{1.0, 0.92, 0.2} : (i == 4 ? Col{0.45, 0.82, 0.95} : kWhite));
+    Text(dc, g_f11, M + 8, y + 4, 170, 16, rows[i], c);
+    AddHit(M, y, 185, 24, [i](int, int, bool) {
+      bool keep = false;
+      if (i == 0) Engine_ToggleAudition();
+      else if (i == 1) {
+        if (Now() - g_clear_armed < 1.5) { g_clear_armed = -10; Engine_ClearAll(); }
+        else { g_clear_armed = Now(); keep = true; }
+      } else if (i == 2) {
+        g_learn = !g_learn;
+        if (!g_learn) Engine_CancelLearn(nullptr);
+      } else if (i == 3) { S.midi_keys_on = !S.midi_keys_on; SettingsChanged(); }
+      else if (i == 4) { S.auto_warp = !S.auto_warp; SettingsChanged(); Engine_RequestRetime(); }
+      else if (i == 5) PostMessage(g_hwnd, WM_USER + 1001, g_docked ? 0 : 1, 0);
+      else if (i == 6) {
+        g_theme = (g_theme + 1) % 5;
+        SetExtState("ConsoleLooperTheme", "name", kThemeNames[g_theme], true);
+        keep = true;
+      } else PostMessage(g_hwnd, WM_CLOSE, 0, 0);
+      g_menu = keep;
+    });
+  }
+}
 
-void UpdateLayout(HWND hwnd) {
+void Paint(HWND hwnd) {
+  PAINTSTRUCT ps;
+  HDC dc = BeginPaint(hwnd, &ps);
+  if (!dc) return;
   RECT cr;
   GetClientRect(hwnd, &cr);
+  LoadTheme();
+  g_hits.clear();
   const double cw = std::abs(cr.right - cr.left), ch = std::abs(cr.bottom - cr.top);
-  g_ox = std::max(0.0, std::floor((cw - kWindowW) / 2.0));
-  // Decide from what REAPER is really doing, not just from our own flag
-  g_docked_eff = g_docked;
-  {
-    bool floating = false;
-    if (g_hwnd && DockIsChildOfDock(g_hwnd, &floating) >= 0) g_docked_eff = true;
+  g_ox = 0;
+  Fill(dc, 0, 0, std::max<double>(cw, kWindowW), std::max<double>(ch, kWindowH), kBg);
+  g_ox = std::max(0.0, std::floor((cw - kWindowW) / 2));  // centred when docked
+
+  Button(dc, M, 6, 78, 22, g_menu ? "Menu ^" : "Menu v", g_menu, [] { g_menu = !g_menu; });
+  if (g_learn) {
+    DrawLearn(dc);
+  } else if (g_page == MIXER) {
+    DrawMixer(dc);
+    DrawGrid(dc);
+  } else if (g_page == GLOBAL) {
+    DrawGlobal(dc);
+  } else if (g_page == CLIP) {
+    DrawClip(dc);
+  } else {
+    DrawMain(dc);
+    DrawGrid(dc);
   }
-  const double gap = 12.0;
-  double total_h = kWindowH;
-  g_lay = PanelLayout();
-  const double side = g_ox - 2 * gap;  // free width beside the main block, minus margins
-  if (side >= 330.0) {                 // enough room: panels left and right (docked or a wide floating window)
-    const double w = std::min(side, 520.0);
-    g_lay.active = true;
-    g_lay.side = true;
-    g_lay.lx = -(gap + w); g_lay.ly = 0; g_lay.lw = w; g_lay.lh = kWindowH;
-    g_lay.rx = kWindowW + gap; g_lay.ry = 0; g_lay.rw = w; g_lay.rh = kWindowH;
-  } else if (g_docked_eff) {           // docked but narrow: stack the panels below
-    const double w = std::max(330.0, std::min(cw - 2 * gap, 520.0));
-    g_lay.active = true;
-    g_lay.side = false;
-    g_lay.lx = (kWindowW - w) / 2; g_lay.ly = kWindowH + gap; g_lay.lw = w; g_lay.lh = 250;
-    g_lay.rx = g_lay.lx; g_lay.ry = g_lay.ly + g_lay.lh + gap; g_lay.rw = w; g_lay.rh = 225;
-    total_h = g_lay.ry + g_lay.rh;
-  }
-  g_oy = std::max(0.0, std::floor((ch - total_h) / 2.0));
-}
 
-struct Widget {
-  enum Kind { Button, Knob, Seg, Menu } kind = Button;
-  double x = 0, y = 0, w = 0, h = 0;
-  std::string label;
-  std::function<std::string()> text;                 // button / menu text, knob value text
-  std::function<bool()> led;                         // LED state (null = no LED)
-  std::function<bool()> enabled;                     // null = always
-  std::function<void()> click;
-  std::function<double()> get;                       // knob, 0..1
-  std::function<void(double)> set;
-  std::function<void()> reset;                       // right-click on a knob
-  double center = -1.0;                              // bipolar knob: value of the centre detent
-  bool two_tone = false;                             // knob arc split into A / B colours
-  std::function<void(HDC, double, double, double, double)> glyph;  // knob: cx,cy,r,v   menu: x,y,w,h
-  std::vector<std::string> opts;                     // segmented picker
-  std::function<std::vector<std::string>()> items;   // menu
-  std::function<int()> cur;
-  std::function<void(int)> pick;
-  int learn_id = 0;
-  const char* learn_name = "";
-  int wid = 0;                                       // stable id (for hit/drag)
-};
-
-struct Flow {
-  double x0, y0, maxw, cx, cy, rowh = 0;
-  Flow(double px, double py, double w) : x0(px), y0(py), maxw(w), cx(px), cy(py) {}
-  void Place(double w, double h, double& ox, double& oy) {
-    if (cx > x0 && cx + w > x0 + maxw) { cx = x0; cy += rowh + 6; rowh = 0; }
-    ox = cx; oy = cy; cx += w + 6; rowh = std::max(rowh, h);
-  }
-  void NewRow() { if (cx > x0) { cx = x0; cy += rowh + 6; rowh = 0; } }
-};
-
-std::string Fmt(const char* f, double a) { char b[64]; snprintf(b, sizeof(b), f, a); return b; }
-std::string FmtI(const char* f, int a) { char b[64]; snprintf(b, sizeof(b), f, a); return b; }
-
-void Line(HDC dc, double x1, double y1, double x2, double y2, const Col& c, int w) {
-  HPEN p = CreatePen(PS_SOLID, w, CR(c));
-  HGDIOBJ op = SelectObject(dc, p);
-  MoveToEx(dc, (int)std::lround(x1 + g_ox), (int)std::lround(y1 + g_oy), nullptr);
-  LineTo(dc, (int)std::lround(x2 + g_ox), (int)std::lround(y2 + g_oy));
-  SelectObject(dc, op);
-  DeleteObject(p);
-}
-
-// Arc in math degrees (counter-clockwise from +x), drawn as short segments.
-void ArcStroke(HDC dc, double cx, double cy, double r, double a0, double a1, const Col& c, int w) {
-  if (std::fabs(a1 - a0) < 0.01) return;
-  HPEN p = CreatePen(PS_SOLID, w, CR(c));
-  HGDIOBJ op = SelectObject(dc, p);
-  const double step = a1 > a0 ? 4.0 : -4.0;
-  const double rad = 3.14159265358979 / 180.0;
-  bool first = true;
-  for (double a = a0;; a += step) {
-    if ((step > 0 && a > a1) || (step < 0 && a < a1)) a = a1;
-    const int px = (int)std::lround(cx + g_ox + r * std::cos(a * rad)), py = (int)std::lround(cy + g_oy - r * std::sin(a * rad));
-    if (first) { MoveToEx(dc, px, py, nullptr); first = false; } else { LineTo(dc, px, py); }
-    if (a == a1) break;
-  }
-  SelectObject(dc, op);
-  DeleteObject(p);
-}
-
-double KnobAngle(double v) { return 225.0 - 270.0 * v; }
-
-void BuildWidgets(std::vector<Widget>& v) {
-  v.clear();
-  if (!g_lay.active) return;
-  const double kBtnH = 28, kKnobW = 72, kKnobH = 84;
-  int next_id = 1;
-  auto sel_ok = []() { return SelClip() != nullptr; };
-
-  auto add = [&](Widget w) { w.wid = next_id++; v.push_back(std::move(w)); };
-  auto button = [&](Flow& f, double w, const char* label, std::function<void()> click, int learn_id = 0,
-                    const char* lname = "", std::function<bool()> led = nullptr, std::function<bool()> en = nullptr) {
-    Widget x; x.kind = Widget::Button; x.w = w; x.h = kBtnH; f.Place(w, kBtnH, x.x, x.y);
-    x.label = label; x.click = click; x.learn_id = learn_id; x.learn_name = lname; x.led = led; x.enabled = en;
-    add(x);
+  const double w4 = (kWindowW - M * 2 - 15) / 4.0;
+  auto page = [](Page p) {
+    g_learn = false;
+    Engine_CancelLearn(nullptr);
+    g_page = g_page == p ? MAIN : p;
   };
-  auto knob = [&](Flow& f, const char* label, std::function<double()> get, std::function<void(double)> set,
-                  std::function<void()> reset, std::function<std::string()> text, std::function<bool()> en = nullptr,
-                  double center = -1.0) {
-    Widget x; x.kind = Widget::Knob; x.w = kKnobW; x.h = kKnobH; f.Place(kKnobW, kKnobH, x.x, x.y);
-    x.label = label; x.get = get; x.set = set; x.reset = reset; x.text = text; x.enabled = en; x.center = center;
-    add(x);
-    return (int)v.size() - 1;
-  };
-
-  // ---------------- left: global controls ----------------
-  {
-    Flow f(g_lay.lx + 10, g_lay.ly + 26, g_lay.lw - 20);
-    button(f, 80, "Undo Rec", [] { Engine_DoAction(23); }, 23, "Undo Rec");
-    button(f, 80, "Stop All", [] { Engine_DoAction(28); }, 28, "Stop all clips");
-    button(f, 80, "Warp", [] { Engine_DoAction(27); }, 27, "Auto-warp toggle", [] { return S.auto_warp; });
-    button(f, 80, "MIDI Keys", [] { S.midi_keys_on = !S.midi_keys_on; SettingsChanged(); }, 0, "", [] { return S.midi_keys_on; });
-    button(f, 80, "Map Keys", [] { Engine_QuickMapKeys(); });
-    f.NewRow();
-    {  // launch / stop quantise with a little grid graphic
-      Widget x; x.kind = Widget::Menu; x.w = 200; x.h = kBtnH; f.Place(x.w, x.h, x.x, x.y);
-      x.text = [] { return std::string("Quantize: ") + QuantLabel(S.quant_index); };
-      x.items = [] { std::vector<std::string> it; for (int i = 0; i < QuantCount(); ++i) it.push_back(QuantLabel(i)); return it; };
-      x.cur = [] { return S.quant_index; };
-      x.pick = [](int i) { S.quant_index = i; SettingsChanged(); };
-      x.learn_id = 24; x.learn_name = "Quantize cycle";
-      x.glyph = [](HDC dc, double gx, double gy, double gw, double gh) {
-        static const int ticks[] = {0, 16, 8, 4, 2, 1, 1};
-        const int n = ticks[std::max(0, std::min(S.quant_index, 6))];
-        const double x0 = gx + gw - 82, x1 = gx + gw - 30, my = gy + gh / 2;
-        Line(dc, x0, my + 7, x1, my + 7, Col{0.3, 0.3, 0.32}, 1);
-        for (int i = 0; i < n; ++i) {
-          const double tx = x0 + (n > 1 ? (x1 - x0) * i / (double)n : 0.0);
-          Line(dc, tx, my + 7, tx, my + 7 - (i == 0 ? 12 : 7), Col{0.55, 0.7, 0.85}, 1);
-        }
-      };
-      add(x);
-    }
-    f.NewRow();
-    knob(f, "FADE IN", [] { return PctFromFadeMs(S.fade_in_ms); },
-         [](double p) { S.fade_in_ms = FadeMsFromPct(p); g_cells_dirty = true; },
-         [] { S.fade_in_ms = 10; g_cells_dirty = true; }, [] { return FmtI("%d ms", S.fade_in_ms); });
-    v.back().glyph = [](HDC dc, double cx, double cy, double, double p) {  // rising ramp
-      const double L = 4 + 20 * p;
-      Line(dc, cx - 11, cy + 7, cx - 11 + L, cy - 7, Col{0.6, 0.8, 0.95}, 2);
-      Line(dc, cx - 11 + L, cy - 7, cx + 11, cy - 7, Col{0.6, 0.8, 0.95}, 2);
-    };
-    knob(f, "FADE OUT", [] { return PctFromFadeMs(S.fade_out_ms); },
-         [](double p) { S.fade_out_ms = FadeMsFromPct(p); g_cells_dirty = true; },
-         [] { S.fade_out_ms = 10; g_cells_dirty = true; }, [] { return FmtI("%d ms", S.fade_out_ms); });
-    v.back().glyph = [](HDC dc, double cx, double cy, double, double p) {  // falling ramp
-      const double L = 4 + 20 * p;
-      Line(dc, cx - 11, cy - 7, cx + 11 - L, cy - 7, Col{0.6, 0.8, 0.95}, 2);
-      Line(dc, cx + 11 - L, cy - 7, cx + 11, cy + 7, Col{0.6, 0.8, 0.95}, 2);
-    };
-    knob(f, "REC LENGTH", [] { return (S.record_bar_length - 1) / 15.0; },
-         [](double p) { S.record_bar_length = std::max(1, std::min(16, (int)std::lround(p * 15.0) + 1)); g_cells_dirty = true; },
-         [] { S.record_bar_length = 2; g_cells_dirty = true; },
-         [] { return FmtI(S.record_bar_length == 1 ? "%d bar" : "%d bars", S.record_bar_length); });
-    v.back().glyph = [](HDC dc, double cx, double cy, double, double) {  // one tick per bar
-      const int n = S.record_bar_length;
-      for (int i = 0; i < n; ++i) {
-        const double tx = cx - 11 + 22.0 * i / std::max(1, n - 1 + (n == 1 ? 1 : 0));
-        Line(dc, tx, cy - 7, tx, cy + 7, Col{0.9, 0.45, 0.4}, 1);
-      }
-    };
-    f.NewRow();
-    button(f, kKnobW + 6, "Fade In", [] { Engine_DoAction(25); }, 25, "Fade In toggle", [] { return S.fade_on_launch; });
-    v.back().h = 24;
-    button(f, kKnobW + 6, "Fade Out", [] { Engine_DoAction(26); }, 26, "Fade Out toggle", [] { return S.fade_on_stop; });
-    v.back().h = 24;
-  }
-
-  // ---------------- right: the selected clip ----------------
-  {
-    Flow f(g_lay.rx + 10, g_lay.ry + 26, g_lay.rw - 20);
-    {  // launch mode: four pills
-      Widget x; x.kind = Widget::Seg; x.w = 200; x.h = 28; f.Place(x.w, x.h, x.x, x.y);
-      for (int i = 0; i < LM_COUNT; ++i) x.opts.push_back(LaunchModeLabel(i));
-      x.enabled = sel_ok;
-      x.cur = [] { ClipSettings* c = SelClip(); return c ? c->mode : 0; };
-      x.pick = [](int i) { ClipSettings* c = SelClip(); if (c) { c->mode = i; SaveCellMemory(); } };
-      add(x);
-    }
-    button(f, 80, "Legato", [] { ClipSettings* c = SelClip(); if (c) { c->legato = !c->legato; SaveCellMemory(); } }, 0, "",
-           [] { ClipSettings* c = SelClip(); return c && c->legato; }, sel_ok);
-    v.back().h = 28;
-    f.NewRow();
-    {  // quantise override
-      Widget x; x.kind = Widget::Menu; x.w = 110; x.h = 28; f.Place(x.w, x.h, x.x, x.y);
-      x.enabled = sel_ok;
-      x.text = [] { ClipSettings* c = SelClip(); return std::string("Q: ") + (c && c->quant >= 0 ? QuantLabel(c->quant) : "Global"); };
-      x.items = [] {
-        std::vector<std::string> it = {std::string("Global (") + QuantLabel(S.quant_index) + ")"};
-        for (int i = 0; i < QuantCount(); ++i) it.push_back(QuantLabel(i));
-        return it;
-      };
-      x.cur = [] { ClipSettings* c = SelClip(); return c ? c->quant + 1 : 0; };
-      x.pick = [](int i) { ClipSettings* c = SelClip(); if (c) { c->quant = i - 1; SaveCellMemory(); } };
-      add(x);
-    }
-    {  // warp override: Global / Off / On
-      Widget x; x.kind = Widget::Seg; x.w = 150; x.h = 28; f.Place(x.w, x.h, x.x, x.y);
-      x.opts = {"Warp: Glob", "Off", "On"};
-      x.enabled = sel_ok;
-      x.cur = [] { ClipSettings* c = SelClip(); return c ? c->warp : 0; };
-      x.pick = [](int i) { ClipSettings* c = SelClip(); if (c) { c->warp = i; SaveCellMemory(); } };
-      add(x);
-    }
-    f.NewRow();
-    for (int ab = 0; ab < 2; ++ab) {  // follow actions A and B
-      Widget x; x.kind = Widget::Menu; x.w = 120; x.h = 28; f.Place(x.w, x.h, x.x, x.y);
-      x.enabled = sel_ok;
-      x.text = [ab] { ClipSettings* c = SelClip(); return std::string(ab ? "B: " : "A: ") + FollowActionLabel(c ? (ab ? c->fa_b : c->fa_a) : 0); };
-      x.items = [] { std::vector<std::string> it; for (int i = 0; i < FA_COUNT; ++i) it.push_back(FollowActionLabel(i)); return it; };
-      x.cur = [ab] { ClipSettings* c = SelClip(); return c ? (ab ? c->fa_b : c->fa_a) : 0; };
-      x.pick = [ab](int i) { ClipSettings* c = SelClip(); if (c) { (ab ? c->fa_b : c->fa_a) = i; SaveCellMemory(); } };
-      add(x);
-    }
-    f.NewRow();
-    int k;
-    k = knob(f, "CHANCE A/B", [] { ClipSettings* c = SelClip(); return c ? c->fa_chance / 100.0 : 1.0; },
-             [](double p) { ClipSettings* c = SelClip(); if (c) { c->fa_chance = (int)std::lround(p * 100.0); g_cells_dirty = true; } },
-             [] { ClipSettings* c = SelClip(); if (c) { c->fa_chance = 100; g_cells_dirty = true; } },
-             [] { ClipSettings* c = SelClip(); return FmtI("A%d", c ? c->fa_chance : 100) + FmtI(" B%d", c ? 100 - c->fa_chance : 0); }, sel_ok);
-    v[k].two_tone = true;
-    k = knob(f, "FOLLOW", [] { ClipSettings* c = SelClip(); return c ? c->fa_bars / 32.0 : 0.0; },
-             [](double p) { ClipSettings* c = SelClip(); if (c) { c->fa_bars = (int)std::lround(p * 32.0); g_cells_dirty = true; } },
-             [] { ClipSettings* c = SelClip(); if (c) { c->fa_bars = 0; g_cells_dirty = true; } },
-             [] { ClipSettings* c = SelClip(); return !c || c->fa_bars == 0 ? std::string("Off") : FmtI(c->fa_bars == 1 ? "%d bar" : "%d bars", c->fa_bars); }, sel_ok);
-    v[k].glyph = [](HDC dc, double cx, double cy, double, double) {  // bars before the action fires
-      ClipSettings* c = SelClip();
-      const int n = c ? std::min(c->fa_bars, 12) : 0;
-      for (int i = 0; i < n; ++i) {
-        const double tx = cx - 11 + 22.0 * i / std::max(1, n - 1 + (n == 1 ? 1 : 0));
-        Line(dc, tx, cy - 6, tx, cy + 6, Col{0.95, 0.75, 0.3}, 1);
-      }
-    };
-    knob(f, "GAIN", [] { ClipSettings* c = SelClip(); return c ? (c->gain_db + 24.0) / 36.0 : 24.0 / 36.0; },
-         [](double p) {
-           ClipSettings* c = SelClip();
-           if (!c) return;
-           double db = std::round((-24.0 + p * 36.0) * 2.0) / 2.0;
-           if (std::fabs(db) < 0.5) db = 0.0;
-           c->gain_db = db;
-           g_cells_dirty = true;
-         },
-         [] { ClipSettings* c = SelClip(); if (c) { c->gain_db = 0.0; g_cells_dirty = true; } },
-         [] { ClipSettings* c = SelClip(); return Fmt("%+.1f dB", c ? c->gain_db : 0.0); }, sel_ok, 24.0 / 36.0);
-    knob(f, "PITCH", [] { ClipSettings* c = SelClip(); return c ? (c->transpose + 12.0) / 24.0 : 0.5; },
-         [](double p) { ClipSettings* c = SelClip(); if (c) { c->transpose = (int)std::lround(-12.0 + p * 24.0); g_cells_dirty = true; } },
-         [] { ClipSettings* c = SelClip(); if (c) { c->transpose = 0; g_cells_dirty = true; } },
-         [] { ClipSettings* c = SelClip(); return FmtI("%+d st", c ? c->transpose : 0); }, sel_ok, 0.5);
-  }
-}
-
-bool WidgetEnabled(const Widget& w) { return !w.enabled || w.enabled(); }
-
-void DrawWidget(HDC dc, const Widget& w) {
-  const bool en = WidgetEnabled(w);
-  const double dim = en ? 1.0 : 0.4;
-  const bool learning = S.learn_mode && w.learn_id > 0 && S.learn_target == w.learn_id;
-  const bool flashing = w.learn_id > 0 && S.flash_id == w.learn_id && Now() - S.flash_time < 0.1;
-  const Col edge{0.24, 0.24, 0.26};
-  switch (w.kind) {
-    case Widget::Button:
-    case Widget::Menu: {
-      Col c = flashing ? Over(ACCENT, 0.8, BG) : GRID;
-      Fill(dc, w.x, w.y, w.w, w.h, c);
-      Frame(dc, w.x, w.y, w.w, w.h, 1, edge);
-      double tx = w.x;
-      double tw = w.w;
-      if (w.led) {  // LED
-        const bool on = w.led();
-        Dot(dc, (int)(w.x + 11), (int)(w.y + w.h / 2), 5, on ? Col{0.3, 0.9, 0.45} : Col{0.2, 0.2, 0.22});
-        if (on) Dot(dc, (int)(w.x + 11), (int)(w.y + w.h / 2), 2, Col{0.85, 1.0, 0.9});
-        tx += 18; tw -= 18;
-      }
-      const std::string t = w.kind == Widget::Menu && w.text ? w.text() : w.label;
-      if (w.kind == Widget::Menu) {
-        TextAt(dc, g_f11b, (int)(w.x + 10), (int)(w.y + w.h / 2 - 7), (int)(w.w - 24), t.c_str(), Over(TXT, 0.9 * dim, c));
-        const double cx = w.x + w.w - 12, cy = w.y + w.h / 2;  // caret
-        Line(dc, cx - 4, cy - 2, cx, cy + 3, Over(TXT, 0.8 * dim, c), 2);
-        Line(dc, cx, cy + 3, cx + 4, cy - 2, Over(TXT, 0.8 * dim, c), 2);
-        if (w.glyph) w.glyph(dc, w.x, w.y, w.w, w.h);
-      } else {
-        TextCentered(dc, g_f11b, tx, w.y, tw, w.h, t.c_str(), Over(TXT, 0.9 * dim, c));
-      }
-      break;
-    }
-    case Widget::Seg: {
-      const int n = (int)w.opts.size();
-      const int cur = w.cur ? w.cur() : 0;
-      const double pw = w.w / n;
-      for (int i = 0; i < n; ++i) {
-        const Col c = (i == cur) ? Over(ACCENT, en ? 0.85 : 0.35, BG) : GRID;
-        Fill(dc, w.x + i * pw, w.y, pw - 1, w.h, c);
-        TextCentered(dc, g_f10b, w.x + i * pw, w.y, pw - 1, w.h, w.opts[i].c_str(), Over(i == cur ? Col{1, 1, 1} : TXT, 0.9 * dim, c));
-      }
-      Frame(dc, w.x, w.y, w.w, w.h, 1, edge);
-      break;
-    }
-    case Widget::Knob: {
-      const double v = std::max(0.0, std::min(1.0, w.get ? w.get() : 0.0));
-      const double cx = w.x + w.w / 2, cy = w.y + 34, r = 22;
-      TextCentered(dc, g_f10b, w.x - 6, w.y, w.w + 12, 13, w.label.c_str(), Over(TXT, 0.85 * dim, BG));
-      Dot(dc, (int)cx, (int)cy, (int)r, Col{0.12, 0.12, 0.13});
-      ArcStroke(dc, cx, cy, r - 2, KnobAngle(0.0), KnobAngle(1.0), Col{0.27, 0.27, 0.30}, 3);
-      const Col accent = Over(ACCENT, en ? 1.0 : 0.4, BG);
-      if (w.two_tone) {
-        ArcStroke(dc, cx, cy, r - 2, KnobAngle(0.0), KnobAngle(v), accent, 3);
-        ArcStroke(dc, cx, cy, r - 2, KnobAngle(v), KnobAngle(1.0), Over(Col{0.9, 0.55, 0.2}, en ? 0.9 : 0.35, BG), 3);
-      } else if (w.center >= 0.0) {
-        Line(dc, cx + (r - 6) * std::cos(KnobAngle(w.center) * 0.0174533), cy - (r - 6) * std::sin(KnobAngle(w.center) * 0.0174533),
-             cx + (r + 1) * std::cos(KnobAngle(w.center) * 0.0174533), cy - (r + 1) * std::sin(KnobAngle(w.center) * 0.0174533), Col{0.6, 0.6, 0.62}, 1);
-        ArcStroke(dc, cx, cy, r - 2, KnobAngle(w.center), KnobAngle(v), accent, 3);
-      } else {
-        ArcStroke(dc, cx, cy, r - 2, KnobAngle(0.0), KnobAngle(v), accent, 3);
-      }
-      const double a = KnobAngle(v) * 0.0174533;  // rim tick
-      Line(dc, cx + (r - 13) * std::cos(a), cy - (r - 13) * std::sin(a), cx + (r - 5) * std::cos(a), cy - (r - 5) * std::sin(a),
-           Over(Col{1, 1, 1}, 0.95 * dim, BG), 2);
-      if (w.glyph && en) w.glyph(dc, cx, cy, r, v);
-      const std::string t = w.text ? w.text() : "";
-      TextCentered(dc, g_f10b, w.x - 6, w.y + 62, w.w + 12, 16, t.c_str(), Over(Col{1, 1, 1}, 0.9 * dim, BG));
-      break;
-    }
-  }
-  if (learning) Frame(dc, w.x, w.y, w.w + 1, w.h + 1, 1, Col{1, 1, 0});
-}
-
-bool WidgetHit(const Widget& w, int x, int y) { return x >= w.x && x < w.x + w.w && y >= w.y && y < w.y + w.h; }
-
-bool PanelLeftDown(int x, int y) {
-  if (!g_lay.active) return false;
-  std::vector<Widget> ws;
-  BuildWidgets(ws);
-  for (size_t i = 0; i < ws.size(); ++i) {
-    Widget& w = ws[i];
-    if (!WidgetHit(w, x, y)) continue;
-    if (!WidgetEnabled(w)) return true;
-    switch (w.kind) {
-      case Widget::Button: if (w.click) w.click(); break;
-      case Widget::Seg: {
-        const int n = (int)w.opts.size();
-        const int k = std::max(0, std::min(n - 1, (int)((x - w.x) / (w.w / n))));
-        if (w.pick) w.pick(k);
-        break;
-      }
-      case Widget::Menu: {
-        const int ch = ChooseMenu(w.x, w.y + w.h, w.items ? w.items() : std::vector<std::string>(), w.cur ? w.cur() : 0);
-        if (ch >= 0 && w.pick) w.pick(ch);
-        ReleaseCapture();  // the menu is modal: leave no stuck mouse state
-        g_left_down = false;
-        break;
-      }
-      case Widget::Knob:
-        g_knob = (int)i;
-        g_knob_y0 = y;
-        g_knob_v0 = w.get ? w.get() : 0.0;
-        break;
-    }
-    return true;
-  }
-  return false;
-}
-
-bool PanelRightDown(int x, int y) {
-  if (!g_lay.active) return false;
-  std::vector<Widget> ws;
-  BuildWidgets(ws);
-  for (Widget& w : ws) {
-    if (!WidgetHit(w, x, y)) continue;
-    if (w.learn_id > 0) {
-      Engine_EnterLearn(w.learn_id, w.learn_name);
-    } else if (w.kind == Widget::Knob && w.reset && WidgetEnabled(w)) {
-      w.reset();  // right-click a knob = back to its default
-      SaveCellMemory();
-      g_cells_dirty = false;
-    } else {
-      return false;  // let the window's context menu open
-    }
-    return true;
-  }
-  return false;
-}
-
-void PanelDrag(int y) {
-  if (g_knob < 0 || !g_left_down) return;
-  std::vector<Widget> ws;
-  BuildWidgets(ws);
-  if (g_knob >= (int)ws.size()) return;
-  Widget& w = ws[g_knob];
-  if (w.set) w.set(std::max(0.0, std::min(1.0, g_knob_v0 + (g_knob_y0 - y) / 160.0)));
-}
-
-void PaintPanels(HDC dc) {
-  if (!g_lay.active) return;
-  const Col panel{0.115, 0.115, 0.125}, edge{0.2, 0.2, 0.22};
-  Fill(dc, g_lay.lx, g_lay.ly, g_lay.lw, g_lay.lh, panel);
-  Frame(dc, g_lay.lx, g_lay.ly, g_lay.lw, g_lay.lh, 1, edge);
-  Fill(dc, g_lay.rx, g_lay.ry, g_lay.rw, g_lay.rh, panel);
-  Frame(dc, g_lay.rx, g_lay.ry, g_lay.rw, g_lay.rh, 1, edge);
-  TextAt(dc, g_f11b, (int)(g_lay.lx + 12), (int)(g_lay.ly + 6), (int)g_lay.lw - 24, "GLOBAL", Over(TXT, 0.9, panel));
-  std::string cname;
-  const bool has = SelClip(&cname) != nullptr;
-  const std::string head = has ? "CLIP  -  " + cname : std::string("CLIP  -  select a cell that holds a clip");
-  TextAt(dc, g_f11b, (int)(g_lay.rx + 12), (int)(g_lay.ry + 6), (int)g_lay.rw - 24, head.c_str(), Over(TXT, has ? 0.9 : 0.5, panel));
-  std::vector<Widget> ws;
-  BuildWidgets(ws);
-  for (const Widget& w : ws) DrawWidget(dc, w);
-}
-
-void OnLeftDown(int x, int y) {
-  if (x >= kWindowW - 62 && x <= kWindowW - 10 && y >= 1 && y <= 14) {  // Dock / Float
-    PostMessage(g_hwnd, WM_USER + 1001, g_docked_eff ? 0 : 1, 0);
-    return;
-  }
-  const Geo g;
-  const auto tracks = Tracks();
-  for (int i = 1; i <= kViewLimit; ++i) {
-    MediaTrack* tr = LaneTrack(tracks, i);
-    if (!tr) continue;
-    const int yp = g.LaneY(i);
-    if (!(y > yp && y < yp + g.rect_h)) continue;
-    const std::string guid = TrackGuid(tr);
-    if (x >= g.stop_x && x <= g.margin + g.list_w) {
-      if (S.staged.count(guid)) {
-        StopCell(tr, guid);
-        S.flash_id = 99;
-        S.flash_time = Now();
-      }
-    } else if (x >= g.load_x && x < g.load_x + g.load_btn_w) {
-      LoadClipDialog(guid);
-    } else if (x >= g.margin && x < g.load_x) {
-      const bool copy_mod = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;  // Cmd on macOS
-      if (copy_mod && S.staged.count(guid)) {
-        S.cell_drag_source_guid = guid;
-      } else {
-        SetOnlyTrackSelected(tr);
-        g_pressed_guid = guid;
-        Engine_CellPress(tr, guid);
-      }
-    }
-  }
-  for (int i = 0; i < 12; ++i) {
-    const double bx = g.BtnX(i), by = g.BtnY(i), bw = g.BtnW(i);
-    if (x > bx && x < bx + bw && y > by && y < by + g.btn_h) Engine_DoAction(i + 1);
-    if (i == 6 && x >= g.SliderX() && x <= g.SliderX() + g.SliderW() && y >= by && y <= by + g.btn_h) {
-      g_slider = 1;
-      UpdateSlider(1, x);
-    }
-  }
-  PanelLeftDown(x, y);
-}
-
-void OnLeftUp(int x, int y) {
-  if (!g_pressed_guid.empty()) {  // Gate / Repeat launch modes need the release
-    Engine_CellRelease(g_pressed_guid);
-    g_pressed_guid.clear();
-  }
-  g_knob = -1;
-  if (g_cells_dirty) {
-    g_cells_dirty = false;
-    SaveCellMemory();
-  }
-  if (S.cell_drag_source_guid.empty()) return;
-  const Geo g;
-  const auto tracks = Tracks();
-  if (S.staged.count(S.cell_drag_source_guid)) {
-    for (int i = 1; i <= kViewLimit; ++i) {
-      const int yp = g.LaneY(i);
-      if (x >= g.margin && x < g.load_x && y > yp && y < yp + g.rect_h) {
-        MediaTrack* dst = LaneTrack(tracks, i);
-        if (dst) {
-          const std::string dg = TrackGuid(dst);
-          if (dg != S.cell_drag_source_guid) CopyCellTo(S.cell_drag_source_guid, dg);
-        }
-      }
-    }
-  }
-  S.cell_drag_source_guid.clear();
-}
-
-// returns true when the click was consumed (learn target); false -> show context menu
-bool OnRightDown(int x, int y) {
-  const Geo g;
-  const auto tracks = Tracks();
-  for (int i = 1; i <= kViewLimit; ++i) {
-    if (!LaneTrack(tracks, i)) continue;
-    const int yp = g.LaneY(i);
-    if (!(y > yp && y < yp + g.rect_h)) continue;
-    char label[64];
-    if (x >= g.stop_x && x <= g.margin + g.list_w) {
-      snprintf(label, sizeof(label), "Cell %d STOP", i);
-      Engine_EnterLearn(16 + i, label);
-      return true;
-    } else if (x >= g.load_x && x < g.load_x + g.load_btn_w) {
-      return true;  // load button has no learn action
-    } else if (x >= g.margin && x < g.load_x) {
-      snprintf(label, sizeof(label), "Cell %d LAUNCH", i);
-      Engine_EnterLearn(12 + i, label);
-      return true;
-    }
-  }
-  if (x >= g.sb_x && x <= g.sb_x + g.sb_w && y >= 15 && y <= 15 + g.sb_total_h) {
-    if (y < 15 + g.sb_total_h / 2.0) Engine_EnterLearn(21, "Scrollbar UP");
-    else Engine_EnterLearn(22, "Scrollbar DOWN");
-    return true;
-  }
-  for (int i = 0; i < 12; ++i) {
-    const double bx = g.BtnX(i), by = g.BtnY(i);
-    if (x > bx && x < bx + g.BtnW(i) && y > by && y < by + g.btn_h) {
-      char label[32];
-      snprintf(label, sizeof(label), "Button %d", i + 1);
-      Engine_EnterLearn(i + 1, label);
-      return true;
-    }
-  }
-  if (PanelRightDown(x, y)) return true;
-  return false;
+  static const Col aud{0.25, 0.55, 0.65}, print{0.75, 0.45, 0.15};
+  Button(dc, M, 364, w4, 30, "Mixer", !g_learn && g_page == MIXER, [page] { page(MIXER); });
+  Button(dc, M + (w4 + 5), 364, w4, 30, S.audition ? "Audition" : "Print", true, [] { Engine_ToggleAudition(); }, nullptr,
+         S.audition ? &aud : &print);
+  Button(dc, M + (w4 + 5) * 2, 364, w4, 30, "Global", !g_learn && g_page == GLOBAL, [page] { page(GLOBAL); });
+  Button(dc, M + (w4 + 5) * 3, 364, w4, 30, "Clip", !g_learn && g_page == CLIP, [page] { page(CLIP); });
+  if (g_menu) DrawMenu(dc);
+  if (!g_copy_guid.empty()) Text(dc, g_f11, M, 250, 300, 14, "Copy: drop on a cell", {1, 1, 0});
+  EndPaint(hwnd, &ps);
 }
 
 void OnDropFiles(HDROP hd) {
   POINT pt = {0, 0};
   DragQueryPoint(hd, &pt);
-  pt.x -= (LONG)g_ox;
-  pt.y -= (LONG)g_oy;
-  const Geo g;
+  if (g_page != MAIN || g_learn) return;
   const auto tracks = Tracks();
+  int lane = -1;
+  for (int i = 0; i < kViewLimit; ++i)
+    if (pt.y >= TOP + i * (RECT_H + 5) && pt.y <= TOP + i * (RECT_H + 5) + RECT_H) lane = i;
+  int idx = lane >= 0 ? (int)std::floor(S.scroll_y) + lane : TrackNumber(GetSelectedTrack(nullptr, 0)) - 1;
   const UINT n = DragQueryFile(hd, 0xFFFFFFFF, nullptr, 0);
-  bool any = false;
-  for (UINT f = 0; f < n; ++f) {
+  for (UINT f = 0; f < n; ++f, ++idx) {  // several files fill consecutive cells
     char path[4096] = {0};
     DragQueryFile(hd, f, path, sizeof(path));
-    for (int i = 1; i <= kViewLimit; ++i) {
-      const int yp = g.LaneY(i);
-      if (pt.y >= yp && pt.y <= yp + g.rect_h) {
-        MediaTrack* tr = LaneTrack(tracks, i);
-        if (tr) {
-          AssignFileToCell(TrackGuid(tr), path);
-          any = true;
-        }
-      }
-    }
+    if (idx >= 0 && idx < (int)tracks.size()) AssignFileToCell(TrackGuid(tracks[idx]), path);
   }
-  if (any) SaveCellMemory();
+  SaveCellMemory();
 }
 
-// ---- painting -----------------------------------------------------------------
-void Paint(HWND hwnd) {
-  PAINTSTRUCT ps;
-  HDC dc = BeginPaint(hwnd, &ps);
-  if (!dc) return;
-
-  RECT cr;
-  GetClientRect(hwnd, &cr);
-  LoadTheme();
-  UpdateLayout(hwnd);
-  FillRaw(dc, 0, 0, std::max<double>(std::abs(cr.right - cr.left), kWindowW), std::max<double>(std::abs(cr.bottom - cr.top), kWindowH), BG);
-
-  const Geo g;
-  const auto tracks = Tracks();
-  const double now = Now();
-  const double pulse = (std::sin(now * 8) + 1) / 2;
-  const bool playing = (GetPlayState() & 1) != 0;
-  const double play_pos = GetPlayPosition();
-  MediaTrack* sel = GetSelectedTrack(nullptr, 0);
-
-  for (int i = 1; i <= kViewLimit; ++i) {
-    MediaTrack* tr = LaneTrack(tracks, i);
-    if (!tr) continue;
-    const int tr_idx = (int)std::floor(S.scroll_y) + i;
-    const std::string guid = TrackGuid(tr);
-    const int yp = g.LaneY(i);
-
-    auto it = S.staged.find(guid);
-    const Staged* st = (it != S.staged.end()) ? &it->second : nullptr;
-
-    bool is_playing_now = false;
-    if (st && st->last_end && st->item_len && playing)
-      is_playing_now = play_pos >= (*st->last_end - *st->item_len) && play_pos <= *st->last_end;
-
-    const int native = GetTrackColor(tr);
-    Col cell = EMPTY;
-    if (is_playing_now) {
-      cell = Over(ACCENT, 0.4 + pulse * 0.4, BG);
-    } else if (native != 0) {
-      int r = 0, gg = 0, b = 0;
-      ColorFromNative(native, &r, &gg, &b);
-      cell = Over(Col{r / 255.0, gg / 255.0, b / 255.0}, 0.6, BG);
-    }
-    Fill(dc, g.margin, yp, g.cell_w, g.rect_h, cell);
-
-    if (sel == tr) Frame(dc, g.margin, yp, g.cell_w, g.rect_h, 2, Col{1, 0, 0});
-
-    char tbuf[32];
-    snprintf(tbuf, sizeof(tbuf), "Track %d", tr_idx);
-    TextAt(dc, g_f11, g.margin + 8, yp + 2, 80, tbuf, Col{1, 1, 1});
-    char tname[256] = "";
-    GetSetMediaTrackInfo_String(tr, "P_NAME", tname, false);
-    if (tname[0] && Upper(tname) != Upper(tbuf))
-      TextAt(dc, g_f11, g.margin + 62, yp + 2, g.cell_w - 90, ("[" + std::string(tname) + "]").c_str(), Col{1, 1, 1});
-    const bool missing = st && CellMissing(*st);
-    if (st && !missing && !st->path.empty()) {
-      const auto& pk = Peaks(st->path);
-      for (size_t k = 0; k < pk.size(); ++k) {
-        const double wx = g.margin + 2 + k * (g.cell_w - 4.0) / pk.size(), mid = yp + 25.0;
-        const double top = mid - pk[k].second * 10.0;
-        Fill(dc, wx, top, 2, std::max(1.0, mid - pk[k].first * 10.0 - top), Over(Col{0.68, 0.74, 0.84}, 0.6, cell));
-      }
-    }
-
-    const Col strip = Over(Col{0, 0, 0}, 0.3, cell);
-    Fill(dc, g.margin + 8, yp + 35, g.cell_w - 16, 13, strip);
-    {
-      std::string label = st ? st->name : std::string("[Empty]");
-      if (missing) label = "MISSING: " + label;
-      if (st && st->warp_rate && !st->stopped) {
-        char wb[32];
-        snprintf(wb, sizeof(wb), "  (warp %.2fx)", 1.0 / *st->warp_rate);
-        label += wb;
-      }
-      TextAt(dc, g_f11, g.margin + 11, yp + 36, g.cell_w - 22, label.c_str(),
-             missing ? Col{1.0, 0.35, 0.3} : Over(Col{1, 1, 1}, st ? 0.8 : 0.3, strip));
-    }
-
-    // load (+) button
-    Fill(dc, g.load_x, yp, g.load_btn_w, g.rect_h, GRID);
-    TextCentered(dc, g_f14b, g.load_x, yp, g.load_btn_w, g.rect_h, "+", Over(Col{1, 1, 1}, 0.8, GRID));
-
-    // stop (X) button
-    const bool is_active = st && st->last_end && play_pos < *st->last_end;
-    const Col stop_col{is_active ? 0.6 : 0.2, 0.1, 0.1};
-    Fill(dc, g.stop_x, yp, g.stop_btn_w, g.rect_h, stop_col);
-    TextCentered(dc, g_f16b, g.stop_x, yp, g.stop_btn_w, g.rect_h, "X", Over(Col{1, 1, 1}, 0.8, stop_col));
-
-    if (st && !st->path.empty()) Dot(dc, g.margin + g.cell_w - 8, yp + 7, 3, Col{1, 0.8, 0});
-
-    // clip progress through the current pass (or a blinking bar while queued for its launch point)
-    if (st && st->last_end && st->item_len && *st->item_len > 0 && !st->stopped && playing) {
-      const double pass_start = *st->last_end - *st->item_len;
-      if (play_pos >= pass_start) {
-        const double frac = std::max(0.0, std::min(1.0, (play_pos - pass_start) / *st->item_len));
-        Fill(dc, g.margin, yp + g.rect_h - 4, g.cell_w * frac, 3, Over(Col{1, 1, 1}, 0.85, cell));
-      } else {
-        Fill(dc, g.margin, yp + g.rect_h - 4, g.cell_w, 3, Over(Col{1, 1, 1}, 0.15 + 0.5 * pulse, cell));
-      }
-    }
-    // small tags: launch mode, legato, follow actions
-    if (st && !st->path.empty()) {
-      std::string tag;
-      if (st->cs.mode == LM_GATE) tag += "G ";
-      else if (st->cs.mode == LM_TOGGLE) tag += "T ";
-      else if (st->cs.mode == LM_REPEAT) tag += "R ";
-      if (st->cs.legato) tag += "L ";
-      if (st->cs.fa_bars > 0 && (st->cs.fa_a != FA_NONE || st->cs.fa_b != FA_NONE)) tag += "FA";
-      if (!tag.empty())
-        TextAt(dc, g_f10b, g.margin + g.cell_w - 62, yp + 14, 48, tag.c_str(), Over(Col{1, 0.8, 0}, 0.9, cell));
-    }
-
-    if (S.learn_mode) {
-      if (S.learn_target == 12 + i) Frame(dc, g.margin, yp, g.cell_w + 1, g.rect_h + 1, 1, Col{1, 1, 0});
-      if (S.learn_target == 16 + i) Frame(dc, g.stop_x, yp, g.stop_btn_w + 1, g.rect_h + 1, 1, Col{1, 1, 0});
-    }
+void DeleteFonts() {
+  for (HFONT* f : {&g_f10, &g_f11, &g_f11b, &g_f13b, &g_f14}) {
+    if (*f) DeleteObject(*f);
+    *f = nullptr;
   }
-
-  if (!S.cell_drag_source_guid.empty()) {
-    auto it = S.staged.find(S.cell_drag_source_guid);
-    if (it != S.staged.end()) {
-      std::string s = "Copy: " + (it->second.name.empty() ? std::string("clip") : it->second.name);
-      TextAt(dc, g_f11, g_mx + 12, g_my + 12, 240, s.c_str(), Col{1, 1, 0});
-    }
-  }
-
-  // scrollbar
-  Fill(dc, g.sb_x, 15, g.sb_w, g.sb_total_h, GRID);
-  const int nt = (int)tracks.size();
-  if (nt > kViewLimit) {
-    const double handle_h = std::max(10.0, ((double)kViewLimit / nt) * g.sb_total_h);
-    const double handle_y = 15 + (S.scroll_y / (nt - kViewLimit)) * (g.sb_total_h - handle_h);
-    Fill(dc, g.sb_x + 2, handle_y, g.sb_w - 4, handle_h, Col{0.4, 0.4, 0.4});
-  }
-  if (S.learn_mode) {
-    if (S.learn_target == 21) Frame(dc, g.sb_x, 15, g.sb_w + 1, g.sb_total_h / 2.0 + 1, 1, Col{1, 1, 0});
-    else if (S.learn_target == 22)
-      Frame(dc, g.sb_x, 15 + g.sb_total_h / 2.0, g.sb_w + 1, g.sb_total_h / 2.0 + 1, 1, Col{1, 1, 0});
-  }
-
-  // buttons
-  for (int i = 0; i < 12; ++i) {
-    const int b = i + 1;
-    const double bx = g.BtnX(i), by = g.BtnY(i), bw = g.BtnW(i);
-    const bool flashing = (S.flash_id == b && now - S.flash_time < 0.1);
-    const bool is_rec = (b == 7 && S.is_recording_active);
-    const bool settling = S.recording_session && S.recording_session->manual_stop;
-    const bool pend_stop = (b == 10 && S.pending_transport_stop.has_value()) || (b == 7 && settling);
-    Col c = GRID;
-    if (pend_stop) c = Col{0.8, 0.6, 0.1};
-    else if (is_rec) c = Col{0.8, 0.2, 0.2};
-    else if (flashing) c = Over(ACCENT, 0.8, BG);
-    Fill(dc, bx, by, bw, g.btn_h, c);
-    if (S.learn_mode && S.learn_target == b) Frame(dc, bx, by, bw + 1, g.btn_h + 1, 1, Col{1, 1, 0});
-    TextCentered(dc, g_f11b, bx, by, bw, g.btn_h, ButtonLabel(b), Over(TXT, 0.8, c));
-
-    if (b == 7) {  // record-length slider ("4b")
-      const double sx = g.SliderX(), sw = g.SliderW();
-      Fill(dc, sx, by, sw, g.btn_h, EMPTY);
-      const double fill_w = std::floor(((S.record_bar_length - 1) / 15.0) * sw);
-      Fill(dc, sx, by, fill_w, g.btn_h, Over(ACCENT, 0.6, EMPTY));
-      Frame(dc, sx, by, sw, g.btn_h, 1, GRID);
-      char sb[16];
-      snprintf(sb, sizeof(sb), "%db", S.record_bar_length);
-      TextCentered(dc, g_f10b, sx, by, sw, g.btn_h, sb, Over(Col{1, 1, 1}, 0.9, EMPTY));
-    }
-  }
-
-  PaintPanels(dc);
-  {  // Dock / Float toggle (top-right of the main block)
-    const char* lbl = g_docked_eff ? "Float" : "Dock";
-    Fill(dc, kWindowW - 62, 1, 52, 13, GRID);
-    TextCentered(dc, g_f10b, kWindowW - 62, 1, 52, 13, lbl, Over(TXT, 0.85, GRID));
-  }
-
-  EndPaint(hwnd, &ps);
 }
 
 void SaveWindowState() {
@@ -1068,145 +645,90 @@ void SaveWindowState() {
   }
 }
 
-void ShowContextMenu(HWND hwnd, int x, int y) {
-  HMENU m = CreatePopupMenu();
-  struct Item { const char* text; bool checked; };
-  const Item items[4] = {{g_docked_eff ? "Float window (undock)" : "Dock window in Docker", g_docked_eff},
-                         {"MIDI keys trigger clips", S.midi_keys_on},
-                         {"Quick-map MIDI keys (C D E F launch, G A B C stop)", false},
-                         {"Clear MIDI key mappings", false}};
-  for (int i = 0; i < 4; ++i) {
-    MENUITEMINFO mi = {0};
-    mi.cbSize = sizeof(mi);
-    mi.fMask = MIIM_TYPE | MIIM_ID | MIIM_STATE;
-    mi.fType = MFT_STRING;
-    mi.fState = items[i].checked ? MFS_CHECKED : 0;
-    mi.wID = (unsigned)i + 1;
-    mi.dwTypeData = const_cast<char*>(items[i].text);
-    InsertMenuItem(m, i, TRUE, &mi);
-  }
-  {
-    const std::string label = std::string("Theme: ") + kThemeNames[std::max(0, g_theme)] + " (click for next)";
-    MENUITEMINFO mi = {0};
-    mi.cbSize = sizeof(mi);
-    mi.fMask = MIIM_TYPE | MIIM_ID | MIIM_STATE;
-    mi.fType = MFT_STRING;
-    mi.wID = 5;
-    mi.dwTypeData = const_cast<char*>(label.c_str());
-    InsertMenuItem(m, 4, TRUE, &mi);
-  }
-  POINT p = {x, y};
-  ClientToScreen(hwnd, &p);
-  const int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY, p.x, p.y, 0, hwnd, nullptr);
-  DestroyMenu(m);
-  if (cmd == 1) {
-    PostMessage(hwnd, WM_USER + 1001, g_docked_eff ? 0 : 1, 0);  // handled after this message returns
-  } else if (cmd == 2) {
-    S.midi_keys_on = !S.midi_keys_on;
-    SettingsChanged();
-  } else if (cmd == 3) {
-    Engine_QuickMapKeys();
-  } else if (cmd == 4) {
-    Engine_ClearKeyMap();
-  } else if (cmd == 5) {
-    g_theme = (g_theme + 1) % 5;
-    SetExtState("ConsoleLooperTheme", "name", kThemeNames[g_theme], true);
-    InvalidateRect(hwnd, nullptr, FALSE);
-  }
-}
-
 INT_PTR CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  const int x = (short)LOWORD(lp) - (int)g_ox, y = (short)HIWORD(lp);
   switch (msg) {
-    case WM_INITDIALOG:
-      g_f14 = CreateFont(14, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, "Arial");
-      g_f11 = CreateFont(11, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, "Arial");
-      g_f14b = CreateFont(14, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 0, 0, "Arial");
-      g_f16b = CreateFont(16, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 0, 0, "Arial");
-      g_f11b = CreateFont(11, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 0, 0, "Arial");
-      g_f10b = CreateFont(10, 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 0, 0, "Arial");
+    case WM_INITDIALOG: {
+      auto font = [](int h, int w) { return CreateFont(h, 0, 0, 0, w, 0, 0, 0, 0, 0, 0, 0, 0, "Arial"); };
+      g_f10 = font(10, 400); g_f11 = font(11, 400); g_f11b = font(11, 700); g_f13b = font(13, 700); g_f14 = font(14, 700);
+      if (GetToggleCommandState && GetToggleCommandState(40041) == 1) {
+        Main_OnCommand(40041, 0);
+        g_restore_xfade = true;
+      }
+      SetTimer(hwnd, 1, 10, nullptr);  // extra engine ticks between REAPER's ~30 Hz timer
+      return 0;
+    }
+    case WM_TIMER:
+      Engine_Tick();
       return 0;
     case WM_PAINT:
       Paint(hwnd);
       return 0;
-    case WM_ERASEBKGND:
-      return 1;
     case WM_LBUTTONDOWN:
+    case WM_RBUTTONDOWN: {
       SetFocus(hwnd);
       SetCapture(hwnd);
-      g_left_down = true;
-      g_mx = (short)LOWORD(lp) - (int)g_ox;
-      g_my = (short)HIWORD(lp) - (int)g_oy;
-      OnLeftDown(g_mx, g_my);
+      for (size_t i = g_hits.size(); i-- > 0;) {
+        const Hit h = g_hits[i];
+        if (x < h.x || x >= h.x + h.w || y < h.y || y >= h.y + h.h) continue;
+        if (msg == WM_LBUTTONDOWN && h.left) h.left(x, y, (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0);
+        if (msg == WM_RBUTTONDOWN && h.right) h.right();
+        break;
+      }
       UI_Redraw();
       return 0;
+    }
+    case WM_MOUSEMOVE:
+      if (g_drag) { g_drag(x, y); UI_Redraw(); }
+      return 0;
     case WM_LBUTTONUP:
-      g_mx = (short)LOWORD(lp) - (int)g_ox;
-      g_my = (short)HIWORD(lp) - (int)g_oy;
-      if (g_left_down) {
-        g_left_down = false;
-        ReleaseCapture();
+    case WM_RBUTTONUP:
+      ReleaseCapture();
+      g_drag = nullptr;
+      Engine_ReleaseHeld();
+      if (!g_copy_guid.empty()) {
+        const auto tracks = Tracks();
+        for (int i = 0; i < kViewLimit; ++i) {
+          const int idx = (int)std::floor(S.scroll_y) + i, top = TOP + i * (RECT_H + 5);
+          if (y >= top && y < top + RECT_H && idx < (int)tracks.size() && TrackGuid(tracks[idx]) != g_copy_guid)
+            CopyCellTo(g_copy_guid, TrackGuid(tracks[idx]));
+        }
+        g_copy_guid.clear();
       }
-      g_slider = 0;
-      OnLeftUp(g_mx, g_my);
       UI_Redraw();
       if (!S.learn_mode) SetFocus(GetMainHwnd());  // REAPER shortcuts keep working
       return 0;
-    case WM_RBUTTONDOWN:
-      SetFocus(hwnd);
-      g_mx = (short)LOWORD(lp) - (int)g_ox;
-      g_my = (short)HIWORD(lp) - (int)g_oy;
-      if (!OnRightDown(g_mx, g_my)) ShowContextMenu(hwnd, (short)LOWORD(lp), (short)HIWORD(lp));
+    case WM_MOUSEWHEEL:
+      S.scroll_y = ClampScroll(S.scroll_y - (short)HIWORD(wp) / 120.0);
       UI_Redraw();
       return 0;
-    case WM_USER + 1001:
-      UI_Recreate(wp != 0);
-      return 0;
-    case WM_MOUSEMOVE:
-      g_mx = (short)LOWORD(lp) - (int)g_ox;
-      g_my = (short)HIWORD(lp) - (int)g_oy;
-      if (g_slider && g_left_down) UpdateSlider(g_slider, g_mx);
-      if (g_knob >= 0) PanelDrag(g_my);
-      if (!S.cell_drag_source_guid.empty() || g_slider || g_knob >= 0) UI_Redraw();
-      return 0;
-    case WM_SIZE:
-      UI_Redraw();
-      return 0;
-    case WM_MOUSEWHEEL: {
-      const short delta = (short)HIWORD(wp);
-      if (delta != 0) {
-        S.scroll_y = ClampScroll(S.scroll_y - (delta / 120.0));
-        UI_Redraw();
-      }
-      return 0;
-    }
     case WM_KEYDOWN:
-      if (wp == VK_ESCAPE && S.learn_mode) {
-        Engine_CancelLearn("MIDI learn cancelled.\n");
-      } else if (!S.learn_mode) {
-        if (wp == VK_UP || wp == VK_LEFT) Engine_DoAction(4);
-        else if (wp == VK_DOWN || wp == VK_RIGHT) Engine_DoAction(8);
-      }
-      UI_Redraw();
+      if (wp == VK_ESCAPE && S.learn_mode) Engine_CancelLearn("MIDI learn cancelled.\n");
       return 0;
     case WM_DROPFILES:
       OnDropFiles((HDROP)wp);
       DragFinish((HDROP)wp);
       UI_Redraw();
       return 0;
+    case WM_USER + 1001:
+      UI_Recreate(wp != 0);
+      return 0;
     case WM_CLOSE:
       UI_Close();
       return 0;
     case WM_DESTROY:
+      KillTimer(hwnd, 1);
       if (g_hwnd == hwnd) {
         SaveWindowState();
         if (g_docked) DockWindowRemove(hwnd);
         g_hwnd = nullptr;
       }
-      for (HFONT* f : {&g_f14, &g_f11, &g_f14b, &g_f16b, &g_f11b, &g_f10b}) {
-        if (*f) DeleteObject(*f);
-        *f = nullptr;
-      }
+      g_drag = nullptr;
+      g_hits.clear();
+      DeleteFonts();
       if (!g_recreating) {
+        if (g_restore_xfade && GetToggleCommandState(40041) == 0) Main_OnCommand(40041, 0);
+        g_restore_xfade = false;
         Engine_Close();
         RefreshToolbar2(0, g_cmd_toggle);
       }
@@ -1285,12 +807,12 @@ void UI_Toggle() {
 
 #ifndef _WIN32
 // macOS: SWELL dialog resource (what mac_resgen would generate from an .rc).
-// Client size 350x325 px; scale 1.0 so the numbers are pixels.
+// Client size 350x402 px; scale 1.0 so the numbers are pixels.
 SWELL_DEFINE_DIALOG_RESOURCE_BEGIN(IDD_CONSOLELOOPER,
                                    SWELL_DLG_WS_FLIPPED | SWELL_DLG_WS_NOAUTOSIZE |
-                                       SWELL_DLG_WS_OPAQUE | SWELL_DLG_WS_RESIZABLE |
+                                       SWELL_DLG_WS_OPAQUE |
                                        SWELL_DLG_WS_DROPTARGET,
-                                   "Console Looper", 350, 325, 1.0)
+                                   "Console Looper", 350, 402, 1.0)
 BEGIN
 END
 SWELL_DEFINE_DIALOG_RESOURCE_END(IDD_CONSOLELOOPER)

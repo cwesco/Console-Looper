@@ -1,16 +1,17 @@
 # Parity with Console Looper v5.7 (Lua)
 
-## Added to the v4.5 baseline
-Upper-case text; taller cells with waveform and file name underneath; [track name] beside the number;
-MISSING files; two-click track delete; half-bar relaunch (at the 1 Bar setting); no default fades;
-focus returns to REAPER after a click; themes (right-click menu).
+## Ported
+Menu bar and menu; main, Mixer, Global, Clip and MIDI Learn pages in the script's layout; waveforms, track names,
+one-shot / loop marks, MISSING files; draggable and CC-mappable scrollbar; two-click track delete and Clear All Media;
+Print / Audition; Undo Last; follow actions; quantise start / stop; half-bar relaunch; Legato join;
+Warp re-alignment on toggle and tempo change; themes; auto-crossfade off while open; focus back to REAPER.
 
-## Not yet ported
-- Menu bar and the Mixer / Global / Clip / MIDI Learn pages (the baseline uses docked side panels and a context menu)
-- One-shot mode and its 1 / infinity corner mark
-- Clear All Media, Undo Last page button, Audition mode
-- Grouped MIDI Learn page, CC-mapped scrollbar position
-- Scrollbar drag behaviour matching the script, auto-crossfade switch-off
-- v5.4 Legato join rules and v5.7 warp/grid re-alignment (the baseline has its own legato and warp)
-- MIDI pitch (baseline transpose is audio only)
-- Windows and Linux builds
+## Known differences
+- Pitch changes audio clips only (the script also transposes MIDI notes)
+- Clip page settings and MIDI mappings saved by the Lua script are not read
+- Bar maths for Warp re-alignment assumes 4/4
+- Windows and Linux are not built (CMake targets macOS)
+
+## Timing
+Still REAPER's main thread. Loop items are written ahead on the timeline, so REAPER's audio engine starts them.
+An extra 10 ms window timer runs the engine between REAPER's ~30 Hz timer calls while the window is open.

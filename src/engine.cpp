@@ -13,6 +13,9 @@
 
 namespace cl {
 
+static void CleanupAudition();
+static void ProcessRetime();
+
 State S;
 
 double Now() { return time_precise(); }
@@ -185,7 +188,8 @@ static double NextHalfBar(double pos) {
 bool CellMissing(const Staged& st) {
   return st.midi_chunk.empty() && !st.path.empty() && file_exists && !file_exists(st.path.c_str());
 }
-static int EffQuant(const Staged& st) { return st.cs.quant >= 0 ? st.cs.quant : S.quant_index; }
+static int EffQuant(const Staged& st) { return st.cs.quant >= 0 ? st.cs.quant : ((S.quant_mode & 1) ? S.quant_index : 0); }
+static int StopQuant(const Staged& st) { return st.cs.quant >= 0 ? st.cs.quant : ((S.quant_mode & 2) ? S.quant_index : 0); }
 static double BarLenAt(double t) {
   const int m = MeasureAt(t + 0.0005);
   return MeasureStart(m + 1) - MeasureStart(m);
@@ -297,8 +301,8 @@ void SaveCellMemory() {
     {  // per-clip settings (launch mode, legato, quantise, warp, gain, transpose, follow actions)
       char v[160];
       const ClipSettings& c = st.cs;
-      snprintf(v, sizeof(v), "%d %d %d %d %.3f %d %d %d %d %d", c.mode, c.legato ? 1 : 0, c.quant, c.warp,
-               c.gain_db, c.transpose, c.fa_a, c.fa_b, c.fa_chance, c.fa_bars);
+      snprintf(v, sizeof(v), "%d %d %d %d %.3f %d %d %d %d %d %d", c.mode, c.legato ? 1 : 0, c.quant, c.warp,
+               c.gain_db, c.transpose, c.fa_a, c.fa_b, c.fa_chance, c.fa_bars, c.oneshot ? 1 : 0);
       snprintf(key, sizeof(key), "Cell_%d_cs", count);
       SetProjExtState(nullptr, kExt, key, v);
     }
@@ -355,6 +359,9 @@ static void SaveSettings() {
     SetProjExtState(nullptr, kExt, "FadeOnStop", S.fade_on_stop ? "1" : "0");
     SetProjExtState(nullptr, kExt, "AutoWarp", S.auto_warp ? "1" : "0");
     SetProjExtState(nullptr, kExt, "MidiKeys", S.midi_keys_on ? "1" : "0");
+    snprintf(v, sizeof(v), "%d", S.quant_mode);
+    SetProjExtState(nullptr, kExt, "QuantMode", v);
+    SetProjExtState(nullptr, kExt, "LoopMode", S.audition ? "AUDITION" : "PRINT");
   }
 }
 
@@ -379,7 +386,7 @@ static void LoadCellMemory() {
     S.fade_in_ms = v[0] ? std::max(0, std::min(atoi(v), 500)) : 0;
     v[0] = 0;
     GetProjExtState(nullptr, kExt, "FadeOutMs", v, sizeof(v));
-    S.fade_out_ms = v[0] ? std::max(0, std::min(atoi(v), 500)) : 10;
+    S.fade_out_ms = v[0] ? std::max(0, std::min(atoi(v), 500)) : 0;
     v[0] = 0;
     GetProjExtState(nullptr, kExt, "FadeOnLaunch", v, sizeof(v));
     S.fade_on_launch = v[0] ? (v[0] == '1') : true;
@@ -388,7 +395,13 @@ static void LoadCellMemory() {
     S.fade_on_stop = v[0] ? (v[0] == '1') : true;
     v[0] = 0;
     GetProjExtState(nullptr, kExt, "AutoWarp", v, sizeof(v));
-    S.auto_warp = v[0] ? (v[0] == '1') : true;
+    S.auto_warp = v[0] ? (v[0] == '1') : false;  // the script starts with Warp off
+    v[0] = 0;
+    GetProjExtState(nullptr, kExt, "QuantMode", v, sizeof(v));
+    S.quant_mode = v[0] ? (atoi(v) & 3) : 3;
+    v[0] = 0;
+    GetProjExtState(nullptr, kExt, "LoopMode", v, sizeof(v));
+    S.audition = !strcmp(v, "AUDITION");
     v[0] = 0;
     GetProjExtState(nullptr, kExt, "MidiKeys", v, sizeof(v));
     S.midi_keys_on = v[0] ? (v[0] == '1') : true;
@@ -425,7 +438,9 @@ static void LoadCellMemory() {
             ClipSettings c;
             int mode, leg, q, warp, tr, fa, fb, ch, bars;
             double gain;
-            if (sscanf(csv, "%d %d %d %d %lf %d %d %d %d %d", &mode, &leg, &q, &warp, &gain, &tr, &fa, &fb, &ch, &bars) == 10) {
+            int one = 0;
+            if (sscanf(csv, "%d %d %d %d %lf %d %d %d %d %d %d", &mode, &leg, &q, &warp, &gain, &tr, &fa, &fb, &ch, &bars, &one) >= 10) {
+              c.oneshot = one != 0;
               c.mode = std::max(0, std::min(mode, (int)LM_COUNT - 1));
               c.legato = leg != 0;
               c.quant = std::max(-1, std::min(q, QuantCount() - 1));
@@ -525,8 +540,8 @@ static void ArmLoopItem(Staged& st, const std::string& guid, MediaItem* item, do
   st.stopped = false;
   S.last_launched_guid = guid;
 
-  const double span = *st.item_len * kLoopRepeatCount;
-  SetMediaItemInfo_Value(item, "B_LOOPSRC", 1);
+  const double span = *st.item_len * (st.cs.oneshot ? 1 : kLoopRepeatCount);
+  SetMediaItemInfo_Value(item, "B_LOOPSRC", st.cs.oneshot ? 0 : 1);
   SetMediaItemInfo_Value(item, "D_LENGTH", span);
   st.native_end = target + span;
   st.current_item = item;
@@ -674,7 +689,7 @@ static void TrimItemLeft(MediaItem* item, const Staged& st, double new_start, do
 }
 
 // `phase` = seconds into the loop to start at (legato); 0 = from the beginning.
-static bool PlaceLoop(MediaTrack* tr, const std::string& guid, Staged& st, double target, double phase = 0.0) {
+static bool PlaceLoopItems(MediaTrack* tr, const std::string& guid, Staged& st, double target, double phase) {
   // Legato needs to start mid-loop, which plain looped-source cells can't do: store the clip
   // as a repeat-mode loop of the whole file instead (it sounds the same).
   if (phase > 0.001 && !IsRepeatMode(st) && !st.path.empty() && st.midi_chunk.empty()) {
@@ -721,7 +736,7 @@ static bool PlaceLoop(MediaTrack* tr, const std::string& guid, Staged& st, doubl
     if (!first) return false;
     if (ph > 0.0) TrimItemLeft(first, st, target, first_pos + step, ph);
     MediaItem* last = first;
-    const int made = 1 + AppendRepeats(tr, st, first_pos + step, kLoopRepeatCount - 1, &last);
+    const int made = 1 + AppendRepeats(tr, st, first_pos + step, st.cs.oneshot ? 0 : kLoopRepeatCount - 1, &last);
     ApplyFadeIn(first);  // fade-in on the first repetition only
 
     st.item_len = step;
@@ -759,6 +774,19 @@ static bool PlaceLoop(MediaTrack* tr, const std::string& guid, Staged& st, doubl
   return true;
 }
 
+static bool PlaceLoop(MediaTrack* tr, const std::string& guid, Staged& st, double target, double phase = 0.0) {
+  std::set<MediaItem*> before;
+  for (int i = 0; i < CountTrackMediaItems(tr); ++i) before.insert(GetTrackMediaItem(tr, i));
+  if (!PlaceLoopItems(tr, guid, st, target, phase)) return false;
+  st.anchor_qn = TimeMap2_timeToQN(nullptr, target - std::max(0.0, phase));
+  if (S.audition)
+    for (int i = 0; i < CountTrackMediaItems(tr); ++i) {
+      MediaItem* item = GetTrackMediaItem(tr, i);
+      if (!before.count(item)) st.audition_items.push_back(item);
+    }
+  return true;
+}
+
 // ---------------------------------------------------------------------------
 // Loop engine / validation
 // ---------------------------------------------------------------------------
@@ -768,16 +796,19 @@ static void RunLoopEngine() {
 
   for (auto& kv : S.staged) {
     Staged& st = kv.second;
-    if (st.is_looping && st.last_end && st.item_len && *st.item_len > 0 && !st.stopped) {
+    if (st.cs.oneshot && st.last_end && !st.stopped && play_pos >= *st.last_end && !st.fa_armed) {
+      st.stopped = true;  // a one-shot plays once
+      continue;
+    }
+    if (st.is_looping && !st.cs.oneshot && st.last_end && st.item_len && *st.item_len > 0 && !st.stopped) {
       while (play_pos > *st.last_end) *st.last_end += *st.item_len;
     }
 
-    if (!(st.is_looping && st.native_end && !st.stopped && st.item_len && *st.item_len > 0)) continue;
+    if (!(st.is_looping && !st.cs.oneshot && st.native_end && !st.stopped && st.item_len && *st.item_len > 0)) continue;
     if (play_pos <= (*st.native_end - kLoopLookahead)) continue;
 
     MediaTrack* tr = FindTrackByGuid(kv.first);
-    const bool muted = tr && GetMediaTrackInfo_Value(tr, "B_MUTE") == 1;
-    if (!tr || muted) continue;
+    if (!tr) continue;  // muted tracks keep looping, as in the script
 
     if (IsRepeatMode(st)) {
       MediaItem* last = nullptr;
@@ -1018,7 +1049,7 @@ void StopCell(MediaTrack* tr, const std::string& guid) {
   if (it == S.staged.end()) return;
   // musical stop: the cell ends on the next grid point of its own quantise setting
   const double ref = IsPlaying() ? SchedulePos() : GetCursorPosition();
-  StopCellAt(tr, guid, NextGridTimeQ(ref, EffQuant(it->second)));
+  StopCellAt(tr, guid, NextGridTimeQ(ref, StopQuant(it->second)));
 }
 
 // ---- follow actions ---------------------------------------------------------------------
@@ -1554,6 +1585,10 @@ static void CancelActiveRecording() {
 static void RecordAutoPunch() {
   MediaTrack* sel = GetSelectedTrack(nullptr, 0);
   if (!sel) return;
+  if (!S.is_recording_active && S.audition) {
+    ShowConsoleMsg("CONSOLE LOOPER: SWITCH TO PRINT MODE TO RECORD PERMANENT LOOPS TO THE GRID.\n");
+    return;
+  }
 
   if (!S.is_recording_active) {
     const double start_time = GetNextQuantizedTime();
@@ -1744,6 +1779,8 @@ static void HandleMidiKey(int type, int d1, bool pressed) {
   const int key = NoteKey(type, d1);
   if (S.learn_mode && S.learn_target > 0) {
     if (!pressed) return;
+    if (S.learn_target == 23 && type != 0xB0) return;  // the scrollbar needs a knob or fader
+    for (auto i = S.note_map.begin(); i != S.note_map.end();) i = i->second == S.learn_target ? S.note_map.erase(i) : std::next(i);
     S.note_map[key] = S.learn_target;
     SaveCellMemory();
     char msg[200];
@@ -1786,7 +1823,13 @@ static void ProcessMidiInput() {
     const int d1 = evs[i].d1, d2 = evs[i].d2;
     if (type == 0x90 && d2 > 0) HandleMidiKey(0x90, d1, true);
     else if (type == 0x80 || (type == 0x90 && d2 == 0)) HandleMidiKey(0x90, d1, false);
-    else if (type == 0xB0) HandleMidiKey(0xB0, d1, d2 > 0);
+    else if (type == 0xB0) {
+      auto m = S.note_map.find(NoteKey(0xB0, d1));
+      if (S.midi_keys_on && !S.learn_mode && m != S.note_map.end() && m->second == 23)
+        S.scroll_y = std::floor(d2 / 127.0 * std::max(0, CountTracks(nullptr) - kViewLimit) + 0.5);
+      else
+        HandleMidiKey(0xB0, d1, d2 > 0 || (S.learn_mode && S.learn_target == 23));
+    }
   }
 }
 
@@ -1967,7 +2010,152 @@ void Engine_Open() {
   }
 }
 
-void Engine_Close() { S = State(); }
+void Engine_Close() {
+  if (S.audition) CleanupAudition();  // audition clips never stay on the timeline
+  S = State();
+}
+
+// ---- v5.7 additions ----------------------------------------------------------
+void Engine_RequestRetime() { S.retime_at = Now() + 0.3; }  // wait for the tempo to settle
+
+// Re-place playing loops on the next bar, where they would be had they been in time all along.
+static void ProcessRetime() {
+  if (S.retime_at <= 0 || Now() < S.retime_at) return;
+  S.retime_at = 0;
+  if (!IsPlaying()) return;
+  const double target = NextGridTimeQ(SchedulePos(), 4);
+  MediaTrack* selected = GetSelectedTrack(nullptr, 0);
+  const std::string last = S.last_launched_guid;
+  for (auto& kv : S.staged) {
+    Staged& st = kv.second;
+    MediaTrack* tr = FindTrackByGuid(kv.first);
+    if (!tr || !st.last_end || !st.item_len || st.stopped || st.cs.oneshot || !st.anchor_qn) continue;
+    const double now_qn = TimeMap2_timeToQN(nullptr, target);
+    double loop_qn = TimeMap2_timeToQN(nullptr, *st.last_end) - TimeMap2_timeToQN(nullptr, *st.last_end - *st.item_len);
+    loop_qn = std::max(4.0, std::floor(loop_qn / 4.0 + 0.5) * 4.0);  // whole 4/4 bars
+    double into = std::fmod(now_qn - *st.anchor_qn, loop_qn);
+    if (into < 0) into += loop_qn;
+    double phase = target - TimeMap2_QNToTime(nullptr, now_qn - into);
+    if (phase < 0.01 || !S.auto_warp) phase = 0;
+    const double anchor = *st.anchor_qn;
+    RelaunchAt(tr, kv.first, st, target, phase);
+    st.anchor_qn = anchor;
+  }
+  if (selected) SetOnlyTrackSelected(selected);
+  S.last_launched_guid = last;
+}
+
+static void CleanupAudition() {
+  for (auto& kv : S.staged) {
+    Staged& st = kv.second;
+    if (st.audition_items.empty()) continue;
+    if (MediaTrack* tr = FindTrackByGuid(kv.first))
+      for (int i = CountTrackMediaItems(tr) - 1; i >= 0; --i) {
+        MediaItem* item = GetTrackMediaItem(tr, i);
+        if (std::find(st.audition_items.begin(), st.audition_items.end(), item) != st.audition_items.end())
+          DeleteTrackMediaItem(tr, item);
+      }
+    st.audition_items.clear();
+    st.last_end.reset();
+    st.item_len.reset();
+    st.native_end.reset();
+    st.current_item = nullptr;
+    st.fa_armed = false;
+    st.stopped = true;
+  }
+  UpdateArrange();
+}
+
+void Engine_ToggleAudition() {
+  S.audition = !S.audition;
+  if (!S.audition) CleanupAudition();
+  SaveSettings();
+}
+
+static void ForgetPlayback() {
+  for (auto& kv : S.staged) {
+    Staged& st = kv.second;
+    st.last_end.reset();
+    st.item_len.reset();
+    st.native_end.reset();
+    st.current_item = nullptr;
+    st.audition_items.clear();
+    st.fa_armed = false;
+    st.stopped = true;
+  }
+}
+
+void Engine_ClearAll() {
+  if (S.is_recording_active) {
+    Main_OnCommand(1016, 0);
+    CancelActiveRecording();
+  }
+  Undo_BeginBlock();
+  for (MediaTrack* tr : AllTracks())
+    for (int i = CountTrackMediaItems(tr) - 1; i >= 0; --i) DeleteTrackMediaItem(tr, GetTrackMediaItem(tr, i));
+  ForgetPlayback();
+  UpdateArrange();
+  Undo_EndBlock("CONSOLE LOOPER: CLEAR ALL MEDIA", -1);
+}
+
+void Engine_Undo() {
+  const char* name = Undo_CanUndo2 ? Undo_CanUndo2(nullptr) : nullptr;
+  if (!name || !*name) { S.undo_note = "Nothing to undo"; return; }
+  S.undo_note = std::string("Undid: ") + name;
+  Main_OnCommand(40029, 0);
+  for (auto& kv : S.staged) {
+    Staged& st = kv.second;
+    if (st.current_item && !ValidatePtr2(nullptr, st.current_item, "MediaItem*")) {
+      st.last_end.reset();
+      st.item_len.reset();
+      st.native_end.reset();
+      st.current_item = nullptr;
+      st.stopped = true;
+    }
+  }
+}
+
+static void FadeItem(MediaItem* item) {
+  if (!item || !ValidatePtr2(nullptr, item, "MediaItem*")) return;
+  ApplyFadeIn(item);
+  ApplyFadeOut(item, GetMediaItemInfo_Value(item, "D_LENGTH"));
+  UpdateItemInProject(item);
+}
+void Engine_ApplyFades() {
+  for (auto& kv : S.staged) FadeItem(kv.second.current_item);
+  SaveSettings();
+}
+
+void Engine_ApplyClip(const std::string& guid) {  // pitch changes are heard at once
+  auto it = S.staged.find(guid);
+  if (it == S.staged.end() || !it->second.current_item) return;
+  if (!ValidatePtr2(nullptr, it->second.current_item, "MediaItem*")) return;
+  if (MediaItem_Take* take = GetActiveTake(it->second.current_item))
+    SetMediaItemTakeInfo_Value(take, "D_PITCH", (double)it->second.cs.transpose);
+  UpdateArrange();
+}
+
+void Engine_ForgetBinding() {
+  for (int i = 0; i < 0x10000; ++i) {  // drop stale keys so removed mappings stay removed
+    const bool used = S.note_map.count(i) != 0;
+    if (!used && ((i >> 8) == 0x90 || (i >> 8) == 0xB0) && (i & 255) < 128) {
+      char key[32];
+      snprintf(key, sizeof(key), "NOTE_%d", i);
+      SetProjExtState(nullptr, kExt, key, "");
+    }
+  }
+  for (int v = 1; v < 128; ++v)
+    if (!S.midi_map.count(v)) {
+      char key[32];
+      snprintf(key, sizeof(key), "MIDI_%d", v);
+      SetProjExtState(nullptr, kExt, key, "");
+    }
+  SaveCellMemory();
+}
+
+void Engine_ReleaseHeld() {
+  if (!S.held_guid.empty()) Engine_CellRelease(S.held_guid);
+}
 
 static void DetectProjectChange() {
   ReaProject* p = EnumProjects(-1, nullptr, 0);
@@ -1994,6 +2182,13 @@ void Engine_Tick() {
     Engine_CancelLearn("MIDI learn timed out - no MIDI note or CC arrived. Is the MIDI input enabled (Preferences > MIDI Devices) or the virtual keyboard open?\n");
 
   ProcessMidiInput();
+  if (Master_GetTempo) {
+    const double bpm = Master_GetTempo();
+    if (S.last_bpm > 0 && std::fabs(bpm - S.last_bpm) >= 0.01 && S.auto_warp) Engine_RequestRetime();
+    S.last_bpm = bpm;
+  }
+  ProcessRetime();
+  if (S.audition && !IsPlaying()) CleanupAudition();
   HandleTransportStop();
   ValidateStagedItems();
   RunLoopEngine();

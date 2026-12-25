@@ -46,6 +46,9 @@ bool GetWindowRect(HWND, RECT* r){ r->left=100; r->top=100; r->right=100+g_cw; r
 void SetWindowPos(HWND,HWND,int,int,int,int,int){}
 void ShowWindow(HWND,int){}
 void SetFocus(HWND){}
+UINT_PTR SetTimer(HWND,UINT_PTR,UINT,TIMERPROC){ return 0; }
+BOOL KillTimer(HWND,UINT_PTR){ return TRUE; }
+__attribute__((weak)) WORD GetAsyncKeyState(int){ return 0; }
 HWND SetCapture(HWND){ return nullptr; }
 void ReleaseCapture(){}
 BOOL InvalidateRect(HWND,const RECT*,int){ return TRUE; }
@@ -60,7 +63,6 @@ void ClientToScreen(HWND,POINT*){}
 int TrackPopupMenu(HMENU,int,int,int,int,HWND,const RECT*){ return 0; }
 void DestroyMenu(HMENU){}
 BOOL PostMessage(HWND,UINT,WPARAM,LPARAM){ return TRUE; }
-WORD GetAsyncKeyState(int){ return 0; }
 
 struct FTrack { GUID g; };
 static int dock_idx=0;
@@ -107,9 +109,19 @@ int main(int argc,char** argv){
     S.staged[gA].cs.mode=LM_GATE; S.staged[gA].cs.legato=true; S.staged[gA].cs.quant=2; S.staged[gA].cs.warp=1;
     S.staged[gA].cs.fa_a=FA_NEXT; S.staged[gA].cs.fa_b=FA_STOP; S.staged[gA].cs.fa_chance=70; S.staged[gA].cs.fa_bars=4;
     S.staged[gA].cs.gain_db=-6.0; S.staged[gA].cs.transpose=3;
-    S.fade_in_ms=40; S.fade_out_ms=180; S.record_bar_length=4; S.quant_index=3; S.auto_warp=true; S.fade_on_stop=false;
+    S.auto_warp=true;
   }
-  if(g_proc){ g_proc((HWND)1,WM_INITDIALOG,0,0); g_proc((HWND)1,WM_PAINT,0,0); }
+  GetMediaTrackInfo_Value=[](MediaTrack*,const char* k)->double{ return strcmp(k,"D_VOL")==0?1.0:0.0; };
+  if(g_proc){
+    g_proc((HWND)1,WM_INITDIALOG,0,0); g_proc((HWND)1,WM_PAINT,0,0);
+    auto click=[](int x,int y){ g_proc((HWND)1,WM_LBUTTONDOWN,0,MAKELPARAM(x,y)); g_proc((HWND)1,WM_LBUTTONUP,0,MAKELPARAM(x,y)); g_proc((HWND)1,WM_PAINT,0,0); };
+    if(!strcmp(scenario,"mixer")) click(50,379);
+    if(!strcmp(scenario,"global")) click(217,379);
+    if(!strcmp(scenario,"clip")) click(300,379);
+    if(!strcmp(scenario,"menu")) click(50,17);
+    if(!strcmp(scenario,"learn")){ click(50,17); click(50,94); }
+    g_out.clear(); g_proc((HWND)1,WM_PAINT,0,0);
+  }
   printf("{\"w\":%d,\"h\":%d,\"ops\":[\n",g_cw,g_ch);
   for(size_t i=0;i<g_out.size();++i) printf("%s%s\n",g_out[i].c_str(),i+1<g_out.size()?",":"");
   printf("]}\n");
